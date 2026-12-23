@@ -371,6 +371,39 @@ MavlinkExternalProxy
            except RuntimeError as e:
                return {"error": str(e)}
 
+**When PX4 is silent:**
+
+PX4 can go silent for a while and LeafFC keeps working. Two properties tell you
+about PX4. Only PX4's own heartbeat counts for them, not the one of a ground
+station or another program.
+
+- ``connected``: PX4 is heard. It notices a silent PX4 only after 10 to 15 s.
+- ``px4_alive``: ``connected``, and PX4's last heartbeat is at most 3 s old. Ask
+  this before you start motion. An older Petal App Manager does not have it.
+
+While ``connected`` is ``False`` and LeafFC is still heard, ``send()`` passes only
+messages that stop, hold, land or correct a status:
+
+- ``LEAF_DO_LAND``, ``LEAF_DO_EMERGENCY_ABORT``, ``LEAF_MISSION_HEARTBEAT``
+- ``LEAF_DO_QGC_MISSION_CONTROL_CMD`` with ``PAUSE``, ``ABORT`` or ``LAND_IN_PLACE``
+- ``LEAF_SET_MISSION_STATE`` with ``IDLE``, ``READY``, ``PAUSED_MID_STEP``,
+  ``PAUSED_BETWEEN_STEPS``, ``COMPLETED``, ``FAILED`` or ``CANCELLED``
+
+Everything else is refused: a line in the log says what and why, ``send()`` raises
+nothing, and the message is not sent later. The list is ``ALLOWED_WHILE_PX4_SILENT``
+in ``proxies/external.py``. If LeafFC is not heard either, everything is refused.
+
+.. warning::
+
+   Install this version together with the petal-leafsdk version that holds the start
+   while PX4 is silent (branch ``feat/hold-start-while-px4-silent``).
+
+   - Only this Petal App Manager is new: petal-leafsdk does not ask ``px4_alive``. It
+     can start a mission while PX4 is silent, and takes a refused message for sent.
+     Trajectories go to LeafFC through Redis, so they are not refused here.
+   - Only petal-leafsdk is new: there is no ``px4_alive`` to ask, and a pause or a
+     landing does not reach LeafFC while PX4 is silent.
+
 CloudDBProxy
 ------------
 
