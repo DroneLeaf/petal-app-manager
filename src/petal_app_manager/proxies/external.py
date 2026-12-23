@@ -621,6 +621,8 @@ class MavLinkExternalProxy(ExternalProxy):
         self._autopilot_component_id: int | None = None
         self.leaf_fc_connected = False
         self._last_leaf_fc_heartbeat_time = time.time()
+        # (system, component) that LeafFC sends as, learned from LEAF_HEARTBEAT.
+        self._leaf_fc_source: Tuple[int, int] | None = None
         self._connection_check_interval = 5.0  # Check connection every 5 seconds
         self._heartbeat_timeout = 10.0  # Consider disconnected if no heartbeat for 60s
         self._leaf_fc_heartbeat_timeout = 5.0  # Consider Leaf FC disconnected if no heartbeat for 30s
@@ -801,7 +803,15 @@ class MavLinkExternalProxy(ExternalProxy):
     async def start(self):
         """Open the MAVLink connection then launch the worker thread."""
         self._loop = asyncio.get_running_loop()
-        
+
+        # Track both heartbeats from the start: LeafFC may be there before PX4.
+        for msg_id, handler in (
+            (mavlink_dialect.MAVLINK_MSG_ID_HEARTBEAT, self._on_heartbeat_received),
+            (mavlink_dialect.MAVLINK_MSG_ID_LEAF_HEARTBEAT, self._on_leaf_fc_heartbeat_received),
+        ):
+            if handler not in self._handlers.get(str(msg_id), []):
+                self.register_handler(str(msg_id), handler)
+
         # Schedule initial connection attempt in background (non-blocking)
         # This allows the server to start immediately without waiting for MAVLink
         asyncio.create_task(self._initial_connection_attempt())
@@ -880,12 +890,6 @@ class MavLinkExternalProxy(ExternalProxy):
                     self._last_heartbeat_time = time.time()
                     self._log.info("MAVLink connection established - Heartbeat from sys %s, comp %s",
                                 self.master.target_system, self.master.target_component)
-                    
-                    # Register heartbeat handler to track connection health
-                    if self._on_heartbeat_received not in self._handlers.get(str(mavlink_dialect.MAVLINK_MSG_ID_HEARTBEAT), []):
-                        self.register_handler(str(mavlink_dialect.MAVLINK_MSG_ID_HEARTBEAT), self._on_heartbeat_received)
-                    if self._on_leaf_fc_heartbeat_received not in self._handlers.get(str(mavlink_dialect.MAVLINK_MSG_ID_LEAF_HEARTBEAT), []):
-                        self.register_handler(str(mavlink_dialect.MAVLINK_MSG_ID_LEAF_HEARTBEAT), self._on_leaf_fc_heartbeat_received)
 
                 else:
                     self.connected = False
@@ -1004,8 +1008,10 @@ class MavLinkExternalProxy(ExternalProxy):
                         self._log.warning("No heartbeat received for %.1fs - still disconnected",
                                         current_time - self._last_heartbeat_time)
                 
-                # Attempt reconnection if not connected - BUT only if no FTP operations are in progress
-                if not self.connected and self._recv_running.is_set():
+                # Attempt reconnection if not connected - BUT only if no FTP operations are in progress.
+                # While LeafFC is heard the socket works and only PX4 is silent: reopening it
+                # would lose LeafFC's messages, and PX4's next heartbeat arrives on it anyway.
+                if not self.connected and not self.leaf_fc_connected and self._recv_running.is_set():
                     # Double-check that no FTP operations are running before attempting reconnection
                     if self._download_lock.locked() or self._mav_lock.locked():
                         self._log.debug("Delaying reconnection - FTP operation in progress")
@@ -1120,9 +1126,9 @@ class MavLinkExternalProxy(ExternalProxy):
             time.sleep(timeout)
             return []
 
-        # While disconnected, listen for heartbeats only: the first one brings
-        # the link back. Do not block then, because connection attempts are put
-        # off for as long as they see _mav_lock held.
+        # While PX4 is silent, pass on heartbeats (the first one brings the link
+        # back) and whatever LeafFC sends. Do not block then, because connection
+        # attempts are put off for as long as they see _mav_lock held.
         connected = self.connected
 
         # One message per call: collecting until the link goes quiet never ends
@@ -1134,7 +1140,14 @@ class MavLinkExternalProxy(ExternalProxy):
                 if not connected:
                     time.sleep(timeout)
                 return []
-            if not connected and msg.get_type() != "HEARTBEAT":
+            source = (msg.get_srcSystem(), msg.get_srcComponent())
+            if msg.get_type() == "LEAF_HEARTBEAT":
+                self._leaf_fc_source = source
+            if (
+                not connected
+                and msg.get_type() != "HEARTBEAT"
+                and source != self._leaf_fc_source
+            ):
                 return []
 
             return [
