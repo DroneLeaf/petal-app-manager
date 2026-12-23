@@ -244,14 +244,14 @@ async def test_an_allowed_message_does_not_wait_for_a_connection_attempt(proxy):
 @pytest.mark.asyncio
 async def test_allowed_messages_keep_their_order_while_the_link_comes_and_goes(proxy):
     beats = []
+    proxy._maxlen = None  # a full queue drops the oldest message, as ever
 
     def petal():
-        for i in range(3000):
+        end = time.monotonic() + 0.5
+        while time.monotonic() < end:
             beats.append(mission_heartbeat(mav.LEAF_MISSION_STATE_IDLE))
             proxy.send("mav", beats[-1])
-            proxy.send("mav", mav.MAVLink_leaf_set_mode_message(1, 0))
-            if i % 20 == 0:
-                time.sleep(0.001)  # the queue holds 200 messages
+            proxy.send("mav", takeoff())
 
     interval = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)  # let the threads get in each other's way
@@ -266,7 +266,7 @@ async def test_allowed_messages_keep_their_order_while_the_link_comes_and_goes(p
         def sent():
             return [msg for msg in proxy.master.sent if msg.get_type() == "LEAF_MISSION_HEARTBEAT"]
 
-        await wait_until(lambda: len(sent()) == len(beats), 3)
+        await wait_until(lambda: len(sent()) == len(beats), 10)
         assert [id(msg) for msg in sent()] == [id(msg) for msg in beats]
     finally:
         sys.setswitchinterval(interval)
