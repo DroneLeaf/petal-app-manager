@@ -628,6 +628,7 @@ class MavLinkExternalProxy(ExternalProxy):
         self._heartbeat_task = None
         self._connection_monitor_task = None
         self._reconnect_pending = False
+        self._connect_lock = asyncio.Lock()  # Held for the length of a connection attempt
         self._mav_lock = threading.Lock()
         self._download_lock = threading.Lock()  # Prevent concurrent downloads
         
@@ -835,7 +836,20 @@ class MavLinkExternalProxy(ExternalProxy):
             self._log.warning(f"Initial MAVLink connection attempt failed: {e} - will retry in background")
 
     async def _establish_connection(self):
-        """Establish MAVLink connection and wait for heartbeat."""
+        """Establish MAVLink connection and wait for heartbeat.
+
+        If an attempt is already running, wait for it instead of starting
+        another: a second UDP socket on the port takes all traffic away from
+        the first, which then waits for a heartbeat that cannot arrive.
+        """
+        if self._connect_lock.locked():
+            async with self._connect_lock:
+                return
+        async with self._connect_lock:
+            await self._run_connection_attempt()
+
+    async def _run_connection_attempt(self):
+        """One connection attempt. Call it through _establish_connection()."""
         try:
             if self.master:
                 # Check if any FTP operations are in progress before closing connection
