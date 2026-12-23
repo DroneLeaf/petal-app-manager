@@ -293,6 +293,7 @@ async def build_ftp_proxy(px4_time_msg=None) -> MavLinkFTPProxy:
             proxy.connected = True
             # Also set the master to the mock
             proxy.master = MockMavlink(log_entry=True, px4_time_msg=px4_time_msg)
+            proxy._last_px4_heartbeat = float("inf")  # PX4 stays there, disarmed
             
         # Even if connected, the parser might still be None due to timing issues
         # with the async _schedule_reconnect() task, so ensure it's initialized

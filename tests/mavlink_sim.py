@@ -2,8 +2,10 @@
 Loopback stand-in for mavlink-router + PX4 + LeafFC.
 
 Sends PX4 and LeafFC heartbeats plus steady telemetry from both to a UDP port
-on 127.0.0.1, optionally the heartbeat of a ground station, and answers parameter-list, log-list and log-data requests with
-bursts. It runs as its own process so that it does not share a GIL with the
+on 127.0.0.1, optionally the heartbeat of a ground station, and answers
+parameter-list, log-list and log-data requests with bursts. It also reads files
+over MAVLink FTP: any path is a file of FILE_SIZE bytes, or of 1000 bytes if
+"small" is in it, and listing a directory gets no answer. It runs as its own process so that it does not share a GIL with the
 proxy under test.
 
 Commands on stdin, one per line:
@@ -13,6 +15,8 @@ Commands on stdin, one per line:
     other on | other off    start / stop the heartbeat of a program that
                         pymavlink takes for a vehicle, from system 7
     echo on | echo off  send received heartbeats back, as a router may do
+    armed | disarmed    what PX4's heartbeat says from now on
+    status N            LeafFC sends LEAF_STATUS N from now on
     stats               print one JSON line with counters, and the LEAF_*
                         messages received so far as [type, command field]
     quit
@@ -27,6 +31,7 @@ import os
 import random
 import select
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -37,6 +42,13 @@ os.environ.setdefault("MAVLINK20", "1")
 from pymavlink.dialects.v20 import all as mav  # noqa: E402
 
 HOST = "127.0.0.1"
+FILE_SIZE = 2_000_000  # takes many seconds
+LONG_LOG_ID = 100  # logs from this id on have FILE_SIZE bytes, others 9000
+
+# MAVLink FTP
+FTP_HEADER = struct.Struct("<HBBBBBBI")
+FTP_TERMINATE, FTP_RESET, FTP_OPEN, FTP_BURST, FTP_ACK, FTP_NACK = 1, 2, 4, 15, 128, 129
+FTP_END_OF_FILE = 6
 
 
 class Simulator:
@@ -54,6 +66,10 @@ class Simulator:
         self.gcs_on = False
         self.other_on = False
         self.echo_on = False
+        self.base_mode = 0
+        self.leaf_status = None
+        self.file_size = 0
+        self.ftp_ops: list[int] = []
         self.running = True
         self.sent = Counter()
         self.received = Counter()
@@ -99,10 +115,13 @@ class Simulator:
     def _heartbeats(self) -> None:
         if self.px4_on:
             self._send(mav.MAVLink_heartbeat_message(
-                mav.MAV_TYPE_QUADROTOR, mav.MAV_AUTOPILOT_PX4, 0, 0,
+                mav.MAV_TYPE_QUADROTOR, mav.MAV_AUTOPILOT_PX4, self.base_mode, 0,
                 mav.MAV_STATE_STANDBY, 3).pack(self.px4), "HEARTBEAT")
         if self.leaf_on:
             self._send(self.leaf_heartbeat, "LEAF_HEARTBEAT")
+            if self.leaf_status is not None:
+                self._send(mav.MAVLink_leaf_status_message(
+                    self.leaf_status).pack(self.leaf), "LEAF_STATUS")
         if self.gcs_on:
             self._send(mav.MAVLink_heartbeat_message(
                 mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0,
@@ -147,9 +166,40 @@ class Simulator:
                 self.reply.append(mav.MAVLink_log_entry_message(
                     i, self.logs, self.logs - 1, 1700000000 + i, 1000).pack(self.px4))
         elif kind == "LOG_REQUEST_DATA":
-            for ofs in range(0, 9000, 90):
+            size = FILE_SIZE if msg.id >= LONG_LOG_ID else 9000
+            for ofs in range(msg.ofs, min(size, msg.ofs + msg.count), 90):
                 self.reply.append(mav.MAVLink_log_data_message(
-                    msg.id, ofs, 90, bytes([ofs // 90] * 90)).pack(self.px4))
+                    msg.id, ofs, 90, bytes([ofs // 90 % 256] * 90)).pack(self.px4))
+        elif kind == "LOG_REQUEST_END":
+            self.reply.clear()
+        elif kind == "FILE_TRANSFER_PROTOCOL":
+            self._answer_ftp(msg)
+
+    def _answer_ftp(self, msg) -> None:
+        seq, session, op, size, _, _, _, ofs = FTP_HEADER.unpack(bytes(msg.payload[:12]))
+        self.ftp_ops.append(op)
+
+        def answer(result, data=b"", offset=0, last=0, number=1):
+            header = FTP_HEADER.pack((seq + number) % 65536, session, result, len(data), op, last, 0, offset)
+            self.reply.append(mav.MAVLink_file_transfer_protocol_message(
+                0, msg.get_srcSystem(), msg.get_srcComponent(),
+                (header + data).ljust(251, b"\0")).pack(self.px4))
+
+        if op in (FTP_TERMINATE, FTP_RESET):
+            self.reply.clear()
+            self.file_size = 0
+            answer(FTP_ACK)
+        elif op == FTP_OPEN:
+            path = bytes(msg.payload[12:12 + size])
+            self.file_size = 1000 if b"small" in path else FILE_SIZE
+            answer(FTP_ACK, struct.pack("<I", self.file_size))
+        elif op == FTP_BURST:
+            if ofs >= self.file_size:
+                answer(FTP_NACK, bytes([FTP_END_OF_FILE]), ofs)
+            end = min(self.file_size, ofs + 239 * 1000)
+            for n, start in enumerate(range(ofs, end, 239), 1):
+                stop = min(start + 239, end)
+                answer(FTP_ACK, b"x" * (stop - start), start, int(stop == end), n)
 
     def _command(self, line: str) -> None:
         if line == "px4 off":
@@ -165,8 +215,15 @@ class Simulator:
             self.other_on = line == "other on"
         elif line in ("echo off", "echo on"):
             self.echo_on = line == "echo on"
+        elif line in ("armed", "disarmed"):
+            self.base_mode = mav.MAV_MODE_FLAG_SAFETY_ARMED if line == "armed" else 0
+            self._heartbeats()
+        elif line.startswith("status "):
+            self.leaf_status = int(line.split()[1])
+            self._heartbeats()
         elif line == "stats":
-            print(json.dumps({"sent": self.sent, "received": self.received,
+            print(json.dumps({"sent": self.sent, "received": self.received, "ftp": self.ftp_ops,
+                              "waiting": len(self.reply),
                               "leaf_inbox": self.leaf_inbox}), flush=True)
         elif line == "quit":
             self.running = False

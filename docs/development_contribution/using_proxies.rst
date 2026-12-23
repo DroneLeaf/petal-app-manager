@@ -408,6 +408,21 @@ open. ``send()`` does not tell you whether it arrived.
    - Only petal-leafsdk is new: there is no ``px4_alive`` to ask, and a pause or a
      landing does not reach LeafFC while PX4 is silent.
 
+**Log downloads and file operations:**
+
+A log download or an FTP operation keeps the link for itself, for seconds to
+minutes, and a landing would have to wait. So these raise
+``LongOperationRefusedError`` (a ``RuntimeError``) while the drone is armed or
+flying, and while PX4 is silent:
+
+- ``MavLinkExternalProxy``: ``download_log``, ``download_log_buffered``
+- ``MavLinkFTPProxy``: ``list_ulogs``, ``download_ulog``, ``list_directory``,
+  ``detect_error_logs``, ``clear_error_logs``, ``delete_file``, ``delete_all_logs``
+
+A running one stops with the same error when the drone arms or PX4 goes silent.
+Nothing is resumed: start it again once the drone is disarmed. "Armed" is what PX4's
+heartbeat or LeafFC's ``LEAF_STATUS`` says; one of them is enough.
+
 CloudDBProxy
 ------------
 

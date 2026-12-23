@@ -91,6 +91,22 @@ _FLOAT_TYPES = {
 # may be.
 PX4_ALIVE_MAX_AGE_S = 3.0
 
+# LEAF_STATUS values with which the drone is armed or in the air. Plain numbers,
+# because an older leaf-pymavlink may lack some of the constants.
+ARMED_LEAF_STATUSES = frozenset({
+    1,   # LEARNING, which is done in flight
+    3,   # TAKING_OFF
+    4,   # FLYING
+    5,   # LANDING
+    7,   # ARMED_IDLE
+    8,   # ARMED
+    20,  # MISSION_PAUSED
+    21,  # RETURNING_TO_BASE
+})
+
+# LeafFC repeats its status all the time. An older one says nothing any more.
+LEAF_STATUS_MAX_AGE_S = 5.0
+
 # What petals may still send to LeafFC while PX4 is silent: only messages that
 # stop, hold, land or correct a status, and text for the operator. Anything not
 # listed here is refused.
@@ -213,6 +229,12 @@ ProgressCB = Callable[[float], Awaitable[None]]       # 0.0 - 1.0
 class DownloadCancelledException(Exception):
     """Raised when a download is cancelled by the user."""
     pass
+
+
+class LongOperationRefusedError(RuntimeError):
+    """A log or FTP operation was refused, or stopped, because the drone is armed
+    or flying, or PX4 is silent. Such an operation can keep the link for minutes,
+    and a landing would wait for it. Try again once the drone is disarmed."""
 
 
 class FTPDeleteError(Exception):
@@ -673,6 +695,9 @@ class MavLinkExternalProxy(ExternalProxy):
         self._autopilot_component_id: int | None = None
         # When PX4's last heartbeat was read from the link, time.monotonic().
         self._last_px4_heartbeat: float | None = None
+        self._px4_armed = False  # From PX4's last heartbeat
+        # LeafFC's last LEAF_STATUS, and when it was read, time.monotonic().
+        self._leaf_status: Tuple[int, float] | None = None
         # The link on which PX4 has been heard and made the target.
         self._px4_link: mavutil.mavfile | None = None
         self.leaf_fc_connected = False
@@ -865,6 +890,26 @@ class MavLinkExternalProxy(ExternalProxy):
         return bool(self.connected and last is not None
                     and time.monotonic() - last <= PX4_ALIVE_MAX_AGE_S)
 
+    def _check_long_operation(self) -> None:
+        """Raise LongOperationRefusedError if no operation may keep the link now.
+
+        Every operation that holds ``_mav_lock`` for longer than one message
+        calls this before it starts and each time it has read the link. Cheap,
+        and safe to call from any thread.
+        """
+        status = self._leaf_status
+        if self._px4_armed:
+            why = "the drone is armed (PX4 says so)"
+        elif (status is not None and status[0] in ARMED_LEAF_STATUSES
+                and time.monotonic() - status[1] <= LEAF_STATUS_MAX_AGE_S):
+            why = f"the drone is armed or flying (LeafFC says so, status {status[0]})"
+        elif not self.px4_alive:
+            why = "PX4 is silent"
+        else:
+            return
+        raise LongOperationRefusedError(
+            f"No log or file operations now: {why}. Try again when the drone is disarmed and PX4 is there.")
+
     @property
     def target_system(self) -> int:
         """Return the target system ID of the MAVLink connection."""
@@ -1035,11 +1080,19 @@ class MavLinkExternalProxy(ExternalProxy):
         Notes when PX4 was heard, and makes PX4 the target, whoever reads the
         link and whenever PX4 appears. pymavlink itself takes the first
         vehicle-like heartbeat for PX4's.
+
+        Also notes whether the drone is armed: during a download the handlers get
+        no messages. LEAF_HEARTBEAT has a status too, but LeafFC always sends
+        READY_TO_FLY there.
         """
-        if msg.get_type() != "HEARTBEAT":
+        kind = msg.get_type()
+        if kind == "LEAF_STATUS":
+            self._leaf_status = (msg.status, time.monotonic())
+        if kind != "HEARTBEAT":
             return
         if self._is_px4_heartbeat(msg):
             self._last_px4_heartbeat = time.monotonic()
+            self._px4_armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
             if self._px4_link is not master:
                 master.target_system = msg.get_srcSystem()
                 master.target_component = msg.get_srcComponent()
@@ -2928,15 +2981,23 @@ class MavLinkExternalProxy(ExternalProxy):
                     self._log.warning("Log download cancelled.")
                     break
 
+                try:
+                    self._check_long_operation()
+                except LongOperationRefusedError:
+                    # Or PX4 would go on sending the whole log
+                    self.master.mav.log_request_end_send(
+                        self.master.target_system, self.master.target_component)
+                    raise
+
                 # Use a small timeout so the loop can check the conditions above
                 msg = self.master.recv_match(
                     type="LOG_DATA",
                     blocking=True,
-                    timeout=1.0,
+                    timeout=0.1,
                 )
 
                 if msg is None:
-                    # No message in this 1-second interval; loop again
+                    # No message in this interval; loop again
                     continue
 
                 if msg.id != log_id:
@@ -2979,49 +3040,49 @@ class MavLinkExternalProxy(ExternalProxy):
                     )
                     break
 
-            # --- Assemble the final buffer ---
+        # --- Assemble the final buffer ---
 
-            if size_bytes is not None:
-                total_size = size_bytes
-            else:
-                total_size = max_end  # best guess from largest end offset
+        if size_bytes is not None:
+            total_size = size_bytes
+        else:
+            total_size = max_end  # best guess from largest end offset
 
-            if total_size <= 0:
+        if total_size <= 0:
+            self._log.warning(
+                f"No LOG_DATA received for log {log_id}, returning empty bytes."
+            )
+            completed_event.set()
+            return b""
+
+        result = bytearray(total_size)
+        sorted_ofs = sorted(received_chunks.keys())
+        current = 0
+
+        for ofs in sorted_ofs:
+            chunk = received_chunks[ofs]
+            end = ofs + len(chunk)
+
+            # Detect gaps between chunks
+            if ofs > current:
                 self._log.warning(
-                    f"No LOG_DATA received for log {log_id}, returning empty bytes."
+                    f"Gap detected in log {log_id}: {current} -> {ofs} "
+                    "(missing bytes in this range)."
                 )
-                completed_event.set()
-                return b""
 
-            result = bytearray(total_size)
-            sorted_ofs = sorted(received_chunks.keys())
-            current = 0
+            # Skip chunks fully beyond the expected size
+            if ofs >= total_size:
+                self._log.warning(
+                    f"Chunk at ofs={ofs} (len={len(chunk)}) is beyond total_size={total_size}, skipping."
+                )
+                continue
 
-            for ofs in sorted_ofs:
-                chunk = received_chunks[ofs]
-                end = ofs + len(chunk)
+            # Trim chunk if it extends past total_size
+            if end > total_size:
+                chunk = chunk[: total_size - ofs]
+                end = total_size
 
-                # Detect gaps between chunks
-                if ofs > current:
-                    self._log.warning(
-                        f"Gap detected in log {log_id}: {current} -> {ofs} "
-                        "(missing bytes in this range)."
-                    )
-
-                # Skip chunks fully beyond the expected size
-                if ofs >= total_size:
-                    self._log.warning(
-                        f"Chunk at ofs={ofs} (len={len(chunk)}) is beyond total_size={total_size}, skipping."
-                    )
-                    continue
-
-                # Trim chunk if it extends past total_size
-                if end > total_size:
-                    chunk = chunk[: total_size - ofs]
-                    end = total_size
-
-                result[ofs:end] = chunk
-                current = max(current, end)
+            result[ofs:end] = chunk
+            current = max(current, end)
 
         self._log.info(
             f"Total unique bytes received for log {log_id}: {total_unique_bytes}, "
@@ -3074,9 +3135,12 @@ class MavLinkExternalProxy(ExternalProxy):
             If MAVLink connection is not established.
         TimeoutError
             If no complete log is received within the timeout.
+        LongOperationRefusedError
+            If the drone is armed or gets armed meanwhile, or PX4 is silent.
         """
         if not self.connected:
             raise RuntimeError("MAVLink connection not established")
+        self._check_long_operation()
     
         cancel_event = threading.Event()
 
@@ -3235,9 +3299,15 @@ class MavLinkExternalProxy(ExternalProxy):
         -------
         bytes
             Raw log data.
+
+        Raises
+        ------
+        LongOperationRefusedError
+            If the drone is armed or gets armed meanwhile, or PX4 is silent.
         """
         if not self.connected:
             raise RuntimeError("MAVLink connection not established")
+        self._check_long_operation()
 
         if buffer is None:
             buffer = bytearray()
@@ -3256,17 +3326,28 @@ class MavLinkExternalProxy(ExternalProxy):
             if size_bytes is not None and ofs >= size_bytes:
                 break
             
+            request = asyncio.ensure_future(self._request_chunk(
+                log_id=log_id,
+                ofs=ofs,
+                chunk_size=chunk_size,
+                max_retries=max_retries,
+                timeout=timeout
+            ))
             try:
-                pkt = await self._request_chunk(
-                    log_id=log_id,
-                    ofs=ofs,
-                    chunk_size=chunk_size,
-                    max_retries=max_retries,
-                    timeout=timeout
-                )
+                while not request.done():
+                    self._check_long_operation()
+                    await asyncio.wait({request}, timeout=0.2)
+                pkt = request.result()
             except TimeoutError as exc:
                 self._log.error(f"Failed to download log {log_id} at ofs={ofs}: {exc}")
                 raise
+            except LongOperationRefusedError as exc:
+                self._log.warning(f"Download of log {log_id} stopped at ofs={ofs}: {exc}")
+                self.send("mav", self.master.mav.log_request_end_encode(
+                    self.master.target_system, self.master.target_component))
+                raise
+            finally:
+                request.cancel()
 
             count = int(pkt.count)
             if count < 0:
@@ -3670,6 +3751,8 @@ class MavLinkFTPProxy(BaseProxy):
 
         Returns ``True`` on success, ``False`` on failure.
         """
+        self.mavlink_proxy._check_long_operation()
+
         # 1) Try the NuttX shell rm (works on real hardware)
         ok = await self.mavlink_proxy.delete_file_via_shell(path)
         if ok:
@@ -3684,6 +3767,8 @@ class MavLinkFTPProxy(BaseProxy):
             try:
                 self._parser._delete(path)
                 return True
+            except LongOperationRefusedError:
+                raise
             except Exception as exc:
                 self._log.warning(f"MAVFTP delete also failed for {path}: {exc}")
                 return False
@@ -3705,6 +3790,7 @@ class MavLinkFTPProxy(BaseProxy):
                 if time.time() - t_start > connection_timeout:
                     self._log.error("Timeout waiting for MAVLink FTP connection")
                     raise RuntimeError("MAVLink FTP connection could not be established")
+        self.mavlink_proxy._check_long_operation()
 
         if base is None:
             base = self.mavlink_proxy.root_sd_path
@@ -3733,6 +3819,8 @@ class MavLinkFTPProxy(BaseProxy):
         try:
             raw = await self._loop.run_in_executor(self._exe, self._parser.list_ulogs, entries, base)
             return [ULogInfo(**item) for item in raw]
+        except LongOperationRefusedError:
+            raise
         except Exception as e:
             self._log.warning(f"Failed to list files via FTP: {e}")
             return []
@@ -3767,6 +3855,7 @@ class MavLinkFTPProxy(BaseProxy):
                     if time.time() - t_start > connection_timeout:
                         self._log.error("Timeout waiting for MAVLink FTP connection")
                         raise RuntimeError("MAVLink FTP connection could not be established")
+            self.mavlink_proxy._check_long_operation()
 
             # Initialize parser if not already done (e.g., after reconnection)
             if not hasattr(self, '_parser') or self._parser is None:
@@ -3786,6 +3875,8 @@ class MavLinkFTPProxy(BaseProxy):
                     return local_path
                 else:
                     raise RuntimeError("Download was cancelled or failed without exception")
+            except LongOperationRefusedError:
+                raise
             except Exception as e:
                 self._log.error(f"Failed to download ulog via FTP on attempt {attempt + 1}/{n_attempts}: {e}")
                 last_exception = e
@@ -3822,6 +3913,7 @@ class MavLinkFTPProxy(BaseProxy):
                 if time.time() - t_start > connection_timeout:
                     self._log.error("Timeout waiting for MAVLink connection")
                     raise RuntimeError("MAVLink connection could not be established")
+        self.mavlink_proxy._check_long_operation()
 
         if stop_logger:
             await self.mavlink_proxy.stop_px4_logging()
@@ -3868,6 +3960,7 @@ class MavLinkFTPProxy(BaseProxy):
                 if time.time() - t_start > connection_timeout:
                     self._log.error("Timeout waiting for MAVLink connection")
                     raise RuntimeError("MAVLink connection could not be established")
+        self.mavlink_proxy._check_long_operation()
 
         if base is None:
             base = self.mavlink_proxy.root_sd_path
@@ -3882,6 +3975,8 @@ class MavLinkFTPProxy(BaseProxy):
             dirs = []
             try:
                 base_entries = self._parser._ls(base_dir, retries=2)
+            except LongOperationRefusedError:
+                raise
             except Exception as exc:
                 # Empty directory → MAVFTP returns code 73 (timeout).
                 # Treat as "nothing to delete".
@@ -3897,6 +3992,8 @@ class MavLinkFTPProxy(BaseProxy):
                 dirs.append(sub)
                 try:
                     entries = self._parser._ls(sub, retries=1)
+                except LongOperationRefusedError:
+                    raise
                 except Exception as exc:
                     self._log.warning(f"Skipping {sub}: {exc}")
                     continue
@@ -3999,6 +4096,7 @@ class MavLinkFTPProxy(BaseProxy):
                 if time.time() - t_start > connection_timeout:
                     self._log.error("Timeout waiting for MAVLink FTP connection")
                     raise RuntimeError("MAVLink FTP connection could not be established")
+        self.mavlink_proxy._check_long_operation()
 
         # Initialize parser if not already done
         if not hasattr(self, '_parser') or self._parser is None:
@@ -4013,6 +4111,8 @@ class MavLinkFTPProxy(BaseProxy):
                     for name, size, is_dir in entries
                     if not is_dir and name.startswith("fail_") and name.endswith(".log")
                 ]
+            except LongOperationRefusedError:
+                raise
             except Exception as exc:
                 self._log.warning(f"Failed to list error logs in {remote_path}: {exc}")
                 return []
@@ -4048,6 +4148,7 @@ class MavLinkFTPProxy(BaseProxy):
                 if time.time() - t_start > connection_timeout:
                     self._log.error("Timeout waiting for MAVLink FTP connection")
                     raise RuntimeError("MAVLink FTP connection could not be established")
+        self.mavlink_proxy._check_long_operation()
 
         # Initialize parser if not already done
         if not hasattr(self, '_parser') or self._parser is None:
@@ -4062,6 +4163,8 @@ class MavLinkFTPProxy(BaseProxy):
                     for name, size, is_dir in entries
                     if not is_dir and name.startswith("fail_") and name.endswith(".log")
                 ]
+            except LongOperationRefusedError:
+                raise
             except Exception as exc:
                 self._log.warning(f"Failed to list error logs in {remote_path}: {exc}")
                 return []
@@ -4089,6 +4192,8 @@ class MavLinkFTPProxy(BaseProxy):
                     else:
                         self._log.warning(f"Delete failed for {path} (shell rm and MAVFTP)")
                         failed += 1
+                except LongOperationRefusedError:
+                    raise
                 except Exception as exc:
                     self._log.warning(f"Error deleting {path}: {exc}")
                     failed += 1
@@ -4117,6 +4222,7 @@ class MavLinkFTPProxy(BaseProxy):
                 if time.time() - t_start > connection_timeout:
                     self._log.error("Timeout waiting for MAVLink FTP connection")
                     raise RuntimeError("MAVLink FTP connection could not be established")
+        self.mavlink_proxy._check_long_operation()
 
         if base is None:
             base = self.mavlink_proxy.root_sd_path
@@ -4128,6 +4234,8 @@ class MavLinkFTPProxy(BaseProxy):
         try:
             listing = await self._loop.run_in_executor(self._exe, self._parser.list_directory, base)
             return listing
+        except LongOperationRefusedError:
+            raise
         except Exception as e:
             self._log.warning(f"Failed to list directory via FTP: {e}")
             return []
@@ -4153,6 +4261,26 @@ def _match_ls_to_entries(
                 mapping[log_id] = (name, sz, info['utc'])
                 break
     return mapping
+
+class _InterruptibleLink:
+    """The link as MAVFTP sees it.
+
+    MAVFTP holds the link for seconds to minutes, and cannot be stopped from
+    outside. Here each read raises LongOperationRefusedError once the drone arms.
+    """
+
+    def __init__(self, master, proxy: MavLinkExternalProxy):
+        self._master = master
+        self._proxy = proxy
+
+    def __getattr__(self, name):
+        return getattr(self._master, name)
+
+    def recv_match(self, *args, **kwargs):
+        msg = self._master.recv_match(*args, **kwargs)
+        self._proxy._check_long_operation()
+        return msg
+
 
 class _BlockingParser:
     """
@@ -4182,10 +4310,14 @@ class _BlockingParser:
                         raise RuntimeError("MAVLink master not initialized MAVFTP proxy failed")
                     
                     with self.proxy._mav_lock:
+                        self.proxy._check_long_operation()
                         self.ftp = mavftp.MAVFTP(
-                            self.master, self.master.target_system, self.master.target_component
+                            _InterruptibleLink(self.master, self.proxy),
+                            self.master.target_system, self.master.target_component
                         )
                     break
+                except LongOperationRefusedError:
+                    raise
                 except Exception as e:
                     self._log.warning(f"MAVFTP init attempt failed: {e}")
                     time.sleep(1)
@@ -4198,6 +4330,8 @@ class _BlockingParser:
             self.ftp.ftp_settings.burst_read_size  = 239
             self.ftp.burst_size                    = 239
 
+        except LongOperationRefusedError:
+            raise
         except Exception as e:
             self._log.error(f"Failed to initialize MAVFTP: {e}")
 
@@ -4281,6 +4415,7 @@ class _BlockingParser:
             
             with self.proxy._mav_lock:
                 with self.proxy._download_lock:
+                    self.proxy._check_long_operation()
 
                     ret = self.ftp.cmd_get(
                         [remote_path, str(local_path.absolute())],
@@ -4316,6 +4451,8 @@ class _BlockingParser:
                         if local_path.exists():
                             local_path.unlink()
                         return None
+                    except LongOperationRefusedError:
+                        raise  # The session is closed and the file removed below
                     except (OSError, socket.error) as e:
                         self._log.error(f"FTP error during download: {str(e)}")
                         return None
@@ -4495,6 +4632,8 @@ class _BlockingParser:
                 self._log.warning(f"Connection lost, skipping ls for {base}")
                 return []
             return self._ls(base)
+        except LongOperationRefusedError:
+            raise
         except Exception as e:
             self._log.error(f"Error listing directory {base}: {e}")
             return []
@@ -4600,6 +4739,7 @@ class _BlockingParser:
                                 return []
                             continue
                             
+                        self.proxy._check_long_operation()
                         ack = self.ftp.cmd_list([path])
                         if ack.return_code == 0:
                             return list(set((e.name, e.size_b, e.is_dir) for e in self.ftp.list_result))
@@ -4625,6 +4765,8 @@ class _BlockingParser:
                 else:
                     self._log.error(f"Unexpected socket error during ls: {e}")
                     raise
+            except LongOperationRefusedError:
+                raise
             except Exception as e:
                 self._log.error(f"Error during ls operation (attempt {n}/{retries}): {e}")
                 if n >= retries:
@@ -4693,6 +4835,7 @@ class _BlockingParser:
                                 return
                             continue
                             
+                        self.proxy._check_long_operation()
                         ack = self.ftp.cmd_rm([path])
                         if ack.return_code == 0:
                             self._log.info(f"Successfully deleted {path}")
@@ -4738,6 +4881,8 @@ class _BlockingParser:
                     raise
             except FTPDeleteError:
                 raise  # propagate structured FTP errors as-is
+            except LongOperationRefusedError:
+                raise
             except Exception as e:
                 self._log.error(f"Error during delete operation (attempt {n}/{retries}): {e}")
                 if n >= retries:
