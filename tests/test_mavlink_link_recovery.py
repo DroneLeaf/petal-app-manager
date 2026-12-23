@@ -231,6 +231,9 @@ class Link:
         await self.proxy.stop()
         self.sim.close()
 
+    def target(self):
+        return self.proxy.target_system, self.proxy.target_component
+
     async def lose_px4(self):
         assert await wait_until(lambda: self.proxy.connected and self.proxy.leaf_fc_connected, 8)
         self.sim.command("px4 off")
@@ -356,15 +359,86 @@ def test_only_messages_sent_by_leaf_fc_are_passed_on_while_disconnected():
     assert passed == [("LEAF_HEARTBEAT", 191), ("STATUSTEXT", 191)]
 
 
+# ------------------------------- only PX4's own heartbeat counts as PX4's
+
+FOREIGN_HEARTBEATS = {
+    # name: (system, component, type, autopilot)
+    "ground station": (255, 190, mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID),
+    "ground station as component 1": (255, 1, mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_PX4),
+    "our own echo": (2, 140, mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID),
+    "companion program": (1, 191, mav.MAV_TYPE_ONBOARD_CONTROLLER, mav.MAV_AUTOPILOT_INVALID),
+    "LeafFC posing as PX4": (1, 191, mav.MAV_TYPE_QUADROTOR, mav.MAV_AUTOPILOT_PX4),
+}
+
+
+def heartbeat(system, component, kind, autopilot):
+    msg = mav.MAVLink_heartbeat_message(kind, autopilot, 0, 0, mav.MAV_STATE_ACTIVE, 3)
+    msg.pack(mav.MAVLink(None, srcSystem=system, srcComponent=component))
+    return msg
+
+
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=TimeoutError,
-                   reason="any program's heartbeat counts as PX4's")
+@pytest.mark.parametrize("sender", FOREIGN_HEARTBEATS)
+async def test_a_foreign_heartbeat_says_nothing_about_px4(sender):
+    proxy = make_proxy()
+    proxy._last_heartbeat_time = before = time.time() - 60
+    await proxy._on_heartbeat_received(heartbeat(*FOREIGN_HEARTBEATS[sender]))
+    assert not proxy.connected
+    assert proxy._last_heartbeat_time == before
+
+    await proxy._on_heartbeat_received(
+        heartbeat(1, 1, mav.MAV_TYPE_QUADROTOR, mav.MAV_AUTOPILOT_PX4))
+    assert proxy.connected
+    assert proxy._last_heartbeat_time > before
+
+
+@pytest.mark.asyncio
 async def test_a_ground_station_does_not_hide_a_silent_px4():
-    async with Link(sim_commands=["gcs on"]) as link:
-        proxy = link.proxy
-        assert await wait_until(lambda: proxy._last_autopilot_heartbeat_time and proxy.connected, 8)
-        link.sim.command("px4 off")
-        assert await wait_until(
-            lambda: time.time() - proxy._last_autopilot_heartbeat_time > 3, 8)
-        if proxy.connected:
-            raise TimeoutError("PX4 silent for 3 s (limit 1.5 s), still reported as connected")
+    async with Link(sim_commands=["gcs on", "other on", "echo on"]) as link:
+        await link.lose_px4()
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+            assert not link.proxy.connected
+        assert link.sim.stats()["sent"]["echo"] > 0
+        assert link.target() == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_ground_station_alone_is_not_a_connection():
+    async with Link(sim_commands=["px4 off", "leaf off", "gcs on", "other on"]) as link:
+        for _ in range(120):  # longer than the 5 s that an attempt waits
+            await asyncio.sleep(0.05)
+            assert not link.proxy.connected
+            assert link.proxy.target_system == 0
+        link.sim.command("px4 on")
+        assert await wait_until(lambda: link.proxy.connected, 8)
+        assert link.target() == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_px4_becomes_the_target_when_it_is_heard_last():
+    async with Link(sim_commands=["px4 off", "gcs on", "other on"]) as link:
+        link.proxy._reconnect_interval = 2.0  # as in the test for LeafFC above
+        assert await wait_until(lambda: link.proxy.leaf_fc_connected, 9)
+        await asyncio.sleep(1.5)
+        assert not link.proxy.connected
+        assert link.proxy.target_system == 0
+        link.sim.command("px4 on")
+        assert await wait_until(lambda: link.proxy.connected, 3)
+        assert link.target() == (1, 1)
+        assert len(link.sockets) == 1
+
+        await asyncio.sleep(1.5)  # more foreign heartbeats
+        assert link.target() == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_the_target_is_kept_when_the_socket_is_reopened_without_px4():
+    async with Link(sim_commands=["gcs on", "other on"]) as link:
+        await link.lose_px4()
+        link.sim.command("leaf off")
+        assert await wait_until(lambda: len(link.sockets) > 1, 5)
+        link.sim.command("leaf on")
+        assert await wait_until(lambda: link.proxy.leaf_fc_connected, 9)
+        assert not link.proxy.connected
+        assert link.target() == (1, 1)

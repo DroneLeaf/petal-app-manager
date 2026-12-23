@@ -10,6 +10,9 @@ Commands on stdin, one per line:
     px4 off | px4 on    stop / resume everything that comes from PX4
     leaf off | leaf on  stop / resume everything that comes from LeafFC
     gcs on | gcs off    start / stop the heartbeat of a ground station
+    other on | other off    start / stop the heartbeat of a program that
+                        pymavlink takes for a vehicle, from system 7
+    echo on | echo off  send received heartbeats back, as a router may do
     stats               print one JSON line with counters
     quit
 
@@ -48,6 +51,8 @@ class Simulator:
         self.px4_on = True
         self.leaf_on = True
         self.gcs_on = False
+        self.other_on = False
+        self.echo_on = False
         self.running = True
         self.sent = Counter()
         self.received = Counter()
@@ -63,6 +68,7 @@ class Simulator:
             b"" if kind == "char" else 0 for kind in fields.fieldtypes
         ]).pack(self.leaf)
         self.gcs = mav.MAVLink(None, srcSystem=255, srcComponent=190)
+        self.other = mav.MAVLink(None, srcSystem=7, srcComponent=240)
         self.rx = mav.MAVLink(None)
         self.rx.robust_parsing = True
 
@@ -99,6 +105,10 @@ class Simulator:
             self._send(mav.MAVLink_heartbeat_message(
                 mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0,
                 mav.MAV_STATE_ACTIVE, 3).pack(self.gcs), "GCS_HEARTBEAT")
+        if self.other_on:
+            self._send(mav.MAVLink_heartbeat_message(
+                mav.MAV_TYPE_GENERIC, mav.MAV_AUTOPILOT_GENERIC, 0, 0,
+                mav.MAV_STATE_ACTIVE, 3).pack(self.other), "OTHER_HEARTBEAT")
 
     def _leaf_telemetry(self) -> None:
         # Numbered, so that a test can see whether one went missing.
@@ -114,6 +124,8 @@ class Simulator:
                 return
             for msg in self.rx.parse_buffer(data) or []:
                 self.received[msg.get_type()] += 1
+                if self.echo_on and msg.get_type() == "HEARTBEAT":
+                    self._send(bytes(msg.get_msgbuf()), "echo")
                 if self.px4_on:
                     self._answer(msg)
 
@@ -143,6 +155,10 @@ class Simulator:
             self.leaf_on = line == "leaf on"
         elif line in ("gcs off", "gcs on"):
             self.gcs_on = line == "gcs on"
+        elif line in ("other off", "other on"):
+            self.other_on = line == "other on"
+        elif line in ("echo off", "echo on"):
+            self.echo_on = line == "echo on"
         elif line == "stats":
             print(json.dumps({"sent": self.sent, "received": self.received}), flush=True)
         elif line == "quit":

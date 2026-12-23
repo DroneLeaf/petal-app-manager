@@ -609,6 +609,8 @@ class MavLinkExternalProxy(ExternalProxy):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._exe = ThreadPoolExecutor(max_workers=1, thread_name_prefix="MavLinkExternalProxy")
         self.connected = False
+        # PX4's own heartbeats only, see _is_px4_heartbeat(). The clock of the
+        # connection monitor, which moves it on during a log download.
         self._last_heartbeat_time = time.time()
         # Tracks ONLY heartbeats originating from the autopilot
         # (MAV_COMP_ID_AUTOPILOT1, autopilot != INVALID, type != GCS).
@@ -619,6 +621,8 @@ class MavLinkExternalProxy(ExternalProxy):
         # Cached source IDs of the autopilot, learned from heartbeats.
         self._autopilot_system_id: int | None = None
         self._autopilot_component_id: int | None = None
+        # The link on which PX4 has been heard and made the target.
+        self._px4_link: mavutil.mavfile | None = None
         self.leaf_fc_connected = False
         self._last_leaf_fc_heartbeat_time = time.time()
         # (system, component) that LeafFC sends as, learned from LEAF_HEARTBEAT.
@@ -880,14 +884,14 @@ class MavLinkExternalProxy(ExternalProxy):
 
             # Try to get a heartbeat with timeout - also run in executor
             try:
-                heartbeat_received = await self._loop.run_in_executor(
+                heartbeat = await self._loop.run_in_executor(
                     self._exe,
                     self._wait_for_heartbeat
                 )
                 
-                if heartbeat_received:
+                if heartbeat:
                     self.connected = True
-                    self._last_heartbeat_time = time.time()
+                    await self._on_heartbeat_received(heartbeat)
                     self._log.info("MAVLink connection established - Heartbeat from sys %s, comp %s",
                                 self.master.target_system, self.master.target_component)
 
@@ -913,54 +917,71 @@ class MavLinkExternalProxy(ExternalProxy):
 
     def _create_mavlink_connection(self):
         """Create MAVLink connection in a separate thread."""
-        return mavutil.mavlink_connection(
+        master = mavutil.mavlink_connection(
             self.endpoint, 
             baud=self.baud, 
             dialect="all",
             source_system=self.source_system_id,
             source_component=self.source_component_id
         )
+        self._restore_target(master)
+        master.message_hooks.append(self._on_link_message)
+        return master
     
     def _wait_for_heartbeat(self):
-        """Wait for heartbeat in a separate thread."""
-        if self.master:
-            return self.master.wait_heartbeat(timeout=5)
+        """Wait up to 5 s for PX4's heartbeat, in a separate thread."""
+        deadline = time.monotonic() + 5
+        while self.master and (left := deadline - time.monotonic()) > 0:
+            msg = self.master.wait_heartbeat(timeout=left)
+            if msg and self._is_px4_heartbeat(msg):
+                return msg
         return False
+
+    @staticmethod
+    def _is_px4_heartbeat(msg) -> bool:
+        """True for PX4's own heartbeat, not one of a ground station, a router,
+        a companion program or our own echo."""
+        return (
+            msg.get_type() == "HEARTBEAT"
+            and msg.get_srcComponent() == mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
+            and msg.autopilot != mavutil.mavlink.MAV_AUTOPILOT_INVALID
+            and msg.type != mavutil.mavlink.MAV_TYPE_GCS
+        )
+
+    def _restore_target(self, master) -> None:
+        """Address PX4 as last heard, or nobody in particular (0) if it never was."""
+        master.target_system = self._autopilot_system_id or 0
+        master.target_component = self._autopilot_component_id or 0
+
+    def _on_link_message(self, master, msg) -> None:
+        """Called by pymavlink for each message, in the thread that reads the link.
+
+        Makes PX4 the target, whoever reads the link and whenever PX4 appears.
+        pymavlink itself takes the first vehicle-like heartbeat for PX4's.
+        """
+        if msg.get_type() != "HEARTBEAT" or self._px4_link is master:
+            return
+        if self._is_px4_heartbeat(msg):
+            master.target_system = msg.get_srcSystem()
+            master.target_component = msg.get_srcComponent()
+            self._px4_link = master
+        else:
+            self._restore_target(master)
 
     async def _on_heartbeat_received(self, msg):
         """Handler for incoming heartbeat messages to track connection health.
 
-        Updates two timestamps:
-          * ``_last_heartbeat_time`` — any HEARTBEAT (used for the generic
-            connection monitor).
-          * ``_last_autopilot_heartbeat_time`` — only HEARTBEATs originating
-            from the autopilot itself (component == MAV_COMP_ID_AUTOPILOT1,
-            non-INVALID autopilot field, non-GCS type). This is what the
-            reboot-confirmation logic uses to detect a real PX4 reboot,
-            since routers / companion computers / echoed heartbeats from
-            this proxy itself would otherwise prevent a "drop" from ever
-            being observed.
+        Only PX4's own heartbeat counts. Those of ground stations, routers and
+        companion programs, or our own echo, would hide that PX4 is silent, or
+        that it reboots.
         """
+        if not self._is_px4_heartbeat(msg):
+            return
         now = time.time()
         self._last_heartbeat_time = now
-
-        try:
-            src_sys = msg.get_srcSystem()
-            src_comp = msg.get_srcComponent()
-            ap_field = getattr(msg, "autopilot", mavutil.mavlink.MAV_AUTOPILOT_INVALID)
-            type_field = getattr(msg, "type", None)
-            mav_type_gcs = getattr(mavutil.mavlink, "MAV_TYPE_GCS", 6)
-            if (
-                src_comp == mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
-                and ap_field != mavutil.mavlink.MAV_AUTOPILOT_INVALID
-                and type_field != mav_type_gcs
-            ):
-                self._last_autopilot_heartbeat_time = now
-                self._autopilot_system_id = src_sys
-                self._autopilot_component_id = src_comp
-        except Exception:
-            # Never let heartbeat bookkeeping break the receive loop.
-            pass
+        self._last_autopilot_heartbeat_time = now
+        self._autopilot_system_id = msg.get_srcSystem()
+        self._autopilot_component_id = msg.get_srcComponent()
 
         if not self.connected:
             self.connected = True
