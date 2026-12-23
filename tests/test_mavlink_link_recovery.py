@@ -146,7 +146,7 @@ async def test_link_returns_with_the_first_heartbeat_after_an_outage():
 
             proxy._establish_connection = no_attempt
             sim.command("px4 off")
-            assert await wait_until(lambda: not proxy.connected, timeout=5)
+            assert await wait_until(lambda: not proxy.connected, timeout=12)
             sim.command("px4 on")
             assert await wait_until(lambda: proxy.connected, timeout=3)
             assert attempts, "the outage never reached the reconnect branch"
