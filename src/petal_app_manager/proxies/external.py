@@ -1104,20 +1104,19 @@ class MavLinkExternalProxy(ExternalProxy):
         if not self.master or not self.connected:
             return []
 
-        out: List[Tuple[str, Any]] = []
+        # One message per call: collecting until the link goes quiet never ends
+        # on a busy link, and nothing (heartbeats included) is handled meanwhile.
         try:
-            while True:
-                with self._mav_lock:
-                    msg = self.master.recv_match(blocking=True, timeout=timeout)
-                    if msg is None:
-                        break
-            
-                msg_type = msg.get_type()
-                msg_id = msg.get_msgId()
-                
-                out.append(("mav", msg))
-                out.append((str(msg_id), msg))
-                out.append((msg_type, msg))
+            with self._mav_lock:
+                msg = self.master.recv_match(blocking=True, timeout=timeout)
+            if msg is None:
+                return []
+
+            return [
+                ("mav", msg),
+                (str(msg.get_msgId()), msg),
+                (msg.get_type(), msg),
+            ]
 
         except (OSError, socket.error) as e:
             # Handle connection errors gracefully
@@ -1132,7 +1131,7 @@ class MavLinkExternalProxy(ExternalProxy):
             # Don't mark as disconnected here, let the heartbeat monitor handle it
             time.sleep(timeout)
         
-        return out
+        return []
 
     def _io_write_once(self, batches):
         """Send queued MAVLink messages."""
