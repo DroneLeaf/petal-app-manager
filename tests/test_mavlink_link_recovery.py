@@ -442,3 +442,42 @@ async def test_the_target_is_kept_when_the_socket_is_reopened_without_px4():
         assert await wait_until(lambda: link.proxy.leaf_fc_connected, 9)
         assert not link.proxy.connected
         assert link.target() == (1, 1)
+
+
+# --------------------------------------------------------------- px4_alive
+
+@pytest.mark.asyncio
+async def test_px4_alive_falls_long_before_connected_does():
+    async with Link(sim_commands=["gcs on", "echo on"]) as link:
+        proxy = link.proxy
+        proxy._heartbeat_timeout = 10.0  # the real one
+        assert await wait_until(lambda: proxy.connected, 8)
+        assert proxy.px4_alive
+        for _ in range(30):  # PX4 sends one heartbeat per second
+            await asyncio.sleep(0.05)
+            assert proxy.px4_alive
+
+        link.sim.command("px4 off")
+        assert await wait_until(lambda: not proxy.px4_alive, 3.5)
+        assert proxy.connected
+
+        link.sim.command("px4 on")
+        assert await wait_until(lambda: proxy.px4_alive, 2)
+
+
+def test_px4_alive_needs_the_connection_and_a_recent_heartbeat():
+    proxy = make_proxy()
+    assert not proxy.px4_alive  # never heard
+
+    proxy.connected = True
+    assert not proxy.px4_alive
+    proxy._last_px4_heartbeat = time.monotonic() - 2.5
+    assert proxy.px4_alive
+    proxy._last_px4_heartbeat = time.monotonic() - 3.5
+    assert not proxy.px4_alive
+
+    proxy._last_px4_heartbeat = time.monotonic()
+    proxy.connected = False
+    assert not proxy.px4_alive
+    with pytest.raises(AttributeError):
+        proxy.px4_alive = True

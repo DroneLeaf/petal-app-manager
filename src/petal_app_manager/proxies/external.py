@@ -86,6 +86,10 @@ _FLOAT_TYPES = {
     mavutil.mavlink.MAV_PARAM_TYPE_REAL64,
 }
 
+# MavLinkExternalProxy.px4_alive: how old PX4's last heartbeat (one per second)
+# may be.
+PX4_ALIVE_MAX_AGE_S = 3.0
+
 ParamSpec = Union[
     Any,                            # value only
     Tuple[Any, Union[str, int]],    # (value, "UINT16") or (value, MAV_PARAM_TYPE_INT32)
@@ -621,6 +625,8 @@ class MavLinkExternalProxy(ExternalProxy):
         # Cached source IDs of the autopilot, learned from heartbeats.
         self._autopilot_system_id: int | None = None
         self._autopilot_component_id: int | None = None
+        # When PX4's last heartbeat was read from the link, time.monotonic().
+        self._last_px4_heartbeat: float | None = None
         # The link on which PX4 has been heard and made the target.
         self._px4_link: mavutil.mavfile | None = None
         self.leaf_fc_connected = False
@@ -790,6 +796,18 @@ class MavLinkExternalProxy(ExternalProxy):
         
 
     @property
+    def px4_alive(self) -> bool:
+        """True while PX4 is there: ask this before you start motion.
+
+        ``connected`` alone notices 10 to 15 s late that PX4 went silent. Here
+        the last heartbeat of PX4 must be at most ``PX4_ALIVE_MAX_AGE_S`` old.
+        Cheap, and safe to call from any thread.
+        """
+        last = self._last_px4_heartbeat
+        return bool(self.connected and last is not None
+                    and time.monotonic() - last <= PX4_ALIVE_MAX_AGE_S)
+
+    @property
     def target_system(self) -> int:
         """Return the target system ID of the MAVLink connection."""
         if self.master:
@@ -956,16 +974,19 @@ class MavLinkExternalProxy(ExternalProxy):
     def _on_link_message(self, master, msg) -> None:
         """Called by pymavlink for each message, in the thread that reads the link.
 
-        Makes PX4 the target, whoever reads the link and whenever PX4 appears.
-        pymavlink itself takes the first vehicle-like heartbeat for PX4's.
+        Notes when PX4 was heard, and makes PX4 the target, whoever reads the
+        link and whenever PX4 appears. pymavlink itself takes the first
+        vehicle-like heartbeat for PX4's.
         """
-        if msg.get_type() != "HEARTBEAT" or self._px4_link is master:
+        if msg.get_type() != "HEARTBEAT":
             return
         if self._is_px4_heartbeat(msg):
-            master.target_system = msg.get_srcSystem()
-            master.target_component = msg.get_srcComponent()
-            self._px4_link = master
-        else:
+            self._last_px4_heartbeat = time.monotonic()
+            if self._px4_link is not master:
+                master.target_system = msg.get_srcSystem()
+                master.target_component = msg.get_srcComponent()
+                self._px4_link = master
+        elif self._px4_link is not master:
             self._restore_target(master)
 
     async def _on_heartbeat_received(self, msg):
