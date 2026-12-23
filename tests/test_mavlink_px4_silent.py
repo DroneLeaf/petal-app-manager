@@ -328,7 +328,7 @@ async def test_pause_and_land_reach_leaf_fc_and_a_start_does_not():
         proxy.send("mav", running, burst_count=3, burst_interval=0.01)
         proxy.send("mav", mav.MAVLink_leaf_do_arm_idle_message(1, 1), burst_count=4)
         proxy.send("mav", paused, burst_count=4, burst_interval=0.02)
-        await asyncio.sleep(0.2)
+        assert await wait_until(lambda: len(link.sim.stats()["leaf_inbox"]) >= 4, 2)
         proxy.send("mav", land(), burst_count=4, burst_interval=0.1)
         assert await wait_until(lambda: len(link.sim.stats()["leaf_inbox"]) >= 8, 2)
         assert link.sim.stats()["leaf_inbox"] == expected
