@@ -392,6 +392,22 @@ async def test_a_foreign_heartbeat_says_nothing_about_px4(sender):
     assert proxy._last_heartbeat_time > before
 
 
+def test_garbage_does_not_break_the_check_for_px4():
+    """An error there would break off whatever is reading the link."""
+    proxy = make_proxy()
+    master = proxy._create_mavlink_connection()
+    try:
+        for msg in (
+            mav.MAVLink_bad_data(b"x", "broken"),
+            mav.MAVLink_unknown(99, b"x"),
+            heartbeat(0, 0, 255, 255),
+            heartbeat(255, 1, 255, 255),
+        ):
+            master.post_message(msg)  # what recv_match does with each message
+    finally:
+        master.close()
+
+
 @pytest.mark.asyncio
 async def test_a_ground_station_does_not_hide_a_silent_px4():
     async with Link(sim_commands=["gcs on", "other on", "echo on"]) as link:

@@ -10,12 +10,14 @@ import asyncio
 import logging
 import os
 import sys
+import time
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
 from mavlink_sim import mav  # noqa: E402
+from petal_app_manager.proxies.external import ExternalProxy  # noqa: E402
 from test_mavlink_link_recovery import Link, make_proxy, wait_until  # noqa: E402
 
 ID = b"mission-1"
@@ -96,6 +98,9 @@ class FakeMaster:
     def send(self, msg):
         self.sent.append(msg)
 
+    def recv_match(self, **_options):
+        return None
+
 
 @pytest.fixture
 def proxy():
@@ -153,17 +158,20 @@ def test_everything_is_sent_while_px4_is_heard(proxy, name):
     assert flush(proxy) == [msg]
 
 
-@pytest.mark.parametrize("lost", ["LeafFC too", "the link"])
-def test_nothing_is_sent_or_kept_when_nobody_is_heard(proxy, lost, caplog):
-    master = proxy.master
-    if lost == "the link":
-        proxy.master = None
-    else:
-        proxy.leaf_fc_connected = False
+def test_landing_is_tried_when_leaf_fc_is_not_heard_either(proxy):
+    """Perhaps only our receiving fails."""
+    proxy.leaf_fc_connected = False
+    proxy.send("mav", takeoff())
+    proxy.send("mav", land())
+    assert [msg.get_type() for msg in flush(proxy)] == ["LEAF_DO_LAND"]
+
+
+def test_nothing_is_kept_when_there_is_no_link(proxy, caplog):
+    master, proxy.master = proxy.master, None
     proxy.send("mav", land())
     flush(proxy)
-    assert "Refused LEAF_DO_LAND" in caplog.text
-    proxy.master, proxy.connected, proxy.leaf_fc_connected = master, True, True
+    assert "Refused LEAF_DO_LAND: the MAVLink link is not open" in caplog.text
+    proxy.master, proxy.connected = master, True
     assert flush(proxy) == []
 
 
@@ -200,7 +208,7 @@ async def test_a_burst_overtaken_by_the_silence(proxy, name, copies, caplog):
     assert caplog.text.count("Refused") == (0 if name == "land" else 1)
 
 
-def test_the_queue_is_cleared_when_px4_goes_silent(proxy):
+def test_what_waits_when_px4_goes_silent_is_refused(proxy):
     """The send thread can be held up by a log download."""
     proxy.connected = True
     waiting = [takeoff(), land(), state(mav.LEAF_MISSION_STATE_RUNNING)]
@@ -215,9 +223,10 @@ def test_the_queue_is_cleared_when_px4_goes_silent(proxy):
 async def test_a_message_the_send_thread_already_holds_is_refused(proxy):
     proxy.connected = True
     waiting = [takeoff(), land()]
+    for msg in waiting:
+        proxy.send("mav", msg)
     with proxy._mav_lock:  # as a log download does
-        writing = asyncio.get_running_loop().run_in_executor(
-            None, proxy._io_write_once, {"mav": waiting})
+        writing = asyncio.get_running_loop().run_in_executor(None, flush, proxy)
         await asyncio.sleep(0.1)
         proxy.connected = False
         proxy.connected = True
@@ -230,6 +239,38 @@ async def test_an_allowed_message_does_not_wait_for_a_connection_attempt(proxy):
     async with proxy._connect_lock:
         proxy.send("mav", land())
         assert len(flush(proxy)) == 1
+
+
+@pytest.mark.asyncio
+async def test_allowed_messages_keep_their_order_while_the_link_comes_and_goes(proxy):
+    beats = []
+
+    def petal():
+        for i in range(3000):
+            beats.append(mission_heartbeat(mav.LEAF_MISSION_STATE_IDLE))
+            proxy.send("mav", beats[-1])
+            proxy.send("mav", mav.MAVLink_leaf_set_mode_message(1, 0))
+            if i % 20 == 0:
+                time.sleep(0.001)  # the queue holds 200 messages
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # let the threads get in each other's way
+    await ExternalProxy.start(proxy)
+    try:
+        work = asyncio.get_running_loop().run_in_executor(None, petal)
+        while not work.done():
+            proxy.connected = not proxy.connected
+            await asyncio.sleep(0)
+        await work
+
+        def sent():
+            return [msg for msg in proxy.master.sent if msg.get_type() == "LEAF_MISSION_HEARTBEAT"]
+
+        await wait_until(lambda: len(sent()) == len(beats), 3)
+        assert [id(msg) for msg in sent()] == [id(msg) for msg in beats]
+    finally:
+        sys.setswitchinterval(interval)
+        await ExternalProxy.stop(proxy)
 
 
 def test_repeated_refusals_do_not_flood_the_log(proxy, caplog):

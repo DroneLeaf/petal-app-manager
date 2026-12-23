@@ -28,6 +28,7 @@ from typing import (
     Dict, 
     List, 
     Mapping, 
+    NamedTuple,
     Tuple, 
     Generator,
     Awaitable,
@@ -596,6 +597,12 @@ class ExternalProxy(BaseProxy):
                     cb, exc
                 )
 
+class _Accepted(NamedTuple):
+    """A message in the send queue of :class:`MavLinkExternalProxy`."""
+    msg: Any
+    silences: int  # How often PX4 had gone silent when send() accepted it
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 class MavLinkExternalProxy(ExternalProxy):
     """
@@ -836,16 +843,7 @@ class MavLinkExternalProxy(ExternalProxy):
         lost = self._connected and not value
         self._connected = value
         if lost:
-            self._px4_silences += 1
-            # What still waits must not go out when PX4 is back.
-            for queue in list(self._send.values()):
-                for _ in range(len(queue)):
-                    try:
-                        msg = queue.popleft()
-                    except IndexError:  # the send thread took the rest
-                        break
-                    if not self._refused(msg):
-                        queue.append(msg)
+            self._px4_silences += 1  # What still waits is refused from now on
 
     @property
     def px4_alive(self) -> bool:
@@ -1272,27 +1270,17 @@ class MavLinkExternalProxy(ExternalProxy):
         While PX4 is silent only ``ALLOWED_WHILE_PX4_SILENT`` is sent. The rest
         is refused: logged, dropped and not sent later.
         """
-        if not self._refused(msg):
-            super().send(key, msg, burst_count, burst_interval)
-
-    async def _send_burst(self, key: str, msg: Any, count: int, interval: float) -> None:
-        """Send a burst. Once a copy is refused, so are all that follow."""
         silences = self._px4_silences
-        for i in range(count):
-            if self._refused(msg, silences):
-                return
-            super().send(key, msg)
-            if i < count - 1:
-                await asyncio.sleep(interval)
+        if not self._refused(msg, silences):
+            super().send(key, _Accepted(msg, silences), burst_count, burst_interval)
 
-    def _refused(self, msg: Any, silences: Optional[int] = None) -> bool:
+    def _refused(self, msg: Any, silences: int) -> bool:
         """True, and logged, if *msg* must not be sent now.
 
         *silences* is ``_px4_silences`` from when *msg* was accepted. If PX4 went
         silent since then, *msg* is refused even when PX4 is back.
         """
-        overtaken = silences is not None and silences != self._px4_silences
-        if self.master and self.connected and not overtaken:
+        if self.master and self.connected and silences == self._px4_silences:
             return False
 
         name = msg.get_type() if hasattr(msg, "get_type") else type(msg).__name__
@@ -1303,16 +1291,15 @@ class MavLinkExternalProxy(ExternalProxy):
             allowed = value in values
             name = f"{name} ({field} {value})"
 
+        # Allowed also when LeafFC is not heard: maybe only our receiving fails.
+        if self.master and allowed:
+            return False
         if not self.master:
             why = "the MAVLink link is not open"
         elif self.connected:
-            why = None if allowed else "PX4 went silent after it was accepted"
-        elif not self.leaf_fc_connected:
-            why = "neither PX4 nor LeafFC is heard"
+            why = "PX4 went silent after it was accepted"
         else:
-            why = None if allowed else "PX4 is silent"
-        if why is None:
-            return False
+            why = "PX4 is silent"
 
         now = time.monotonic()
         if now - self._last_refusal_log.get(name, float("-inf")) >= REFUSAL_LOG_INTERVAL_S:
@@ -1322,9 +1309,8 @@ class MavLinkExternalProxy(ExternalProxy):
 
     def _io_write_once(self, batches):
         """Send queued MAVLink messages."""
-        silences = self._px4_silences
         for key, msgs in batches.items():
-            for msg in msgs:
+            for msg, silences in msgs:
                 try:
                     msg_type = msg.get_type() if hasattr(msg, 'get_type') else 'UNKNOWN'
                     msg_id = msg.get_msgId() if hasattr(msg, 'get_msgId') else 'N/A'

@@ -381,8 +381,8 @@ station or another program.
 - ``px4_alive``: ``connected``, and PX4's last heartbeat is at most 3 s old. Ask
   this before you start motion. An older Petal App Manager does not have it.
 
-While ``connected`` is ``False`` and LeafFC is still heard, ``send()`` passes only
-messages that stop, hold, land or correct a status:
+While ``connected`` is ``False``, ``send()`` passes only messages that stop, hold,
+land or correct a status:
 
 - ``LEAF_DO_LAND``, ``LEAF_DO_EMERGENCY_ABORT``, ``LEAF_MISSION_HEARTBEAT``
 - ``LEAF_DO_QGC_MISSION_CONTROL_CMD`` with ``PAUSE``, ``ABORT`` or ``LAND_IN_PLACE``
@@ -391,7 +391,10 @@ messages that stop, hold, land or correct a status:
 
 Everything else is refused: a line in the log says what and why, ``send()`` raises
 nothing, and the message is not sent later. The list is ``ALLOWED_WHILE_PX4_SILENT``
-in ``proxies/external.py``. If LeafFC is not heard either, everything is refused.
+in ``proxies/external.py``.
+
+A message on the list is sent whether LeafFC is heard or not, as long as the link is
+open. ``send()`` does not tell you whether it arrived.
 
 .. warning::
 
