@@ -1,13 +1,15 @@
 """
 Loopback stand-in for mavlink-router + PX4 + LeafFC.
 
-Sends PX4 and LeafFC heartbeats plus steady telemetry to a UDP port on
-127.0.0.1, and answers parameter-list, log-list and log-data requests with
+Sends PX4 and LeafFC heartbeats plus steady telemetry from both to a UDP port
+on 127.0.0.1, optionally the heartbeat of a ground station, and answers parameter-list, log-list and log-data requests with
 bursts. It runs as its own process so that it does not share a GIL with the
 proxy under test.
 
 Commands on stdin, one per line:
     px4 off | px4 on    stop / resume everything that comes from PX4
+    leaf off | leaf on  stop / resume everything that comes from LeafFC
+    gcs on | gcs off    start / stop the heartbeat of a ground station
     stats               print one JSON line with counters
     quit
 
@@ -34,14 +36,18 @@ HOST = "127.0.0.1"
 
 
 class Simulator:
-    def __init__(self, port: int, rate: float, tick_ms: float, params: int, logs: int, burst_rate: float):
+    def __init__(self, port: int, rate: float, tick_ms: float, params: int, logs: int, burst_rate: float,
+                 leaf_rate: float):
         self.dest = (HOST, port)
         self.rate = rate
         self.tick = tick_ms / 1000.0
         self.params = params
         self.logs = logs
         self.burst_rate = burst_rate
+        self.leaf_rate = leaf_rate
         self.px4_on = True
+        self.leaf_on = True
+        self.gcs_on = False
         self.running = True
         self.sent = Counter()
         self.received = Counter()
@@ -56,6 +62,7 @@ class Simulator:
         self.leaf_heartbeat = fields(*[
             b"" if kind == "char" else 0 for kind in fields.fieldtypes
         ]).pack(self.leaf)
+        self.gcs = mav.MAVLink(None, srcSystem=255, srcComponent=190)
         self.rx = mav.MAVLink(None)
         self.rx.robust_parsing = True
 
@@ -86,7 +93,17 @@ class Simulator:
             self._send(mav.MAVLink_heartbeat_message(
                 mav.MAV_TYPE_QUADROTOR, mav.MAV_AUTOPILOT_PX4, 0, 0,
                 mav.MAV_STATE_STANDBY, 3).pack(self.px4), "HEARTBEAT")
-        self._send(self.leaf_heartbeat, "LEAF_HEARTBEAT")
+        if self.leaf_on:
+            self._send(self.leaf_heartbeat, "LEAF_HEARTBEAT")
+        if self.gcs_on:
+            self._send(mav.MAVLink_heartbeat_message(
+                mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0,
+                mav.MAV_STATE_ACTIVE, 3).pack(self.gcs), "GCS_HEARTBEAT")
+
+    def _leaf_telemetry(self) -> None:
+        # Numbered, so that a test can see whether one went missing.
+        self._send(mav.MAVLink_leaf_setpoint_offset_message(
+            float(self.sent["leaf"]), 0, 0, 0).pack(self.leaf), "leaf")
 
     # -------------------------------------------------------------- receiving
     def _handle_requests(self) -> None:
@@ -122,6 +139,10 @@ class Simulator:
             self.reply.clear()
         elif line == "px4 on":
             self.px4_on = True
+        elif line in ("leaf off", "leaf on"):
+            self.leaf_on = line == "leaf on"
+        elif line in ("gcs off", "gcs on"):
+            self.gcs_on = line == "gcs on"
         elif line == "stats":
             print(json.dumps({"sent": self.sent, "received": self.received}), flush=True)
         elif line == "quit":
@@ -132,7 +153,7 @@ class Simulator:
         start = time.monotonic()
         next_heartbeat = start
         last = start
-        telemetry_due = burst_due = 0.0
+        telemetry_due = leaf_due = burst_due = 0.0
         n = 0
         print("ready", flush=True)
         while self.running:
@@ -151,6 +172,12 @@ class Simulator:
                 if self.px4_on:
                     self._send(self.telemetry[n % 1000], "telemetry")
 
+            leaf_due += elapsed * self.leaf_rate
+            while leaf_due >= 1.0:
+                leaf_due -= 1.0
+                if self.leaf_on:
+                    self._leaf_telemetry()
+
             burst_due = burst_due + elapsed * self.burst_rate if self.reply else 0.0
             while burst_due >= 1.0 and self.reply:
                 burst_due -= 1.0
@@ -158,8 +185,11 @@ class Simulator:
 
             ready, _, _ = select.select([sys.stdin], [], [], self.tick)
             if ready:
-                line = sys.stdin.readline()
-                self._command(line.strip() if line else "quit")
+                # Unbuffered: select() does not see lines that readline() has
+                # already taken from the pipe.
+                data = os.read(sys.stdin.fileno(), 4096)
+                for line in data.decode().splitlines() if data else ["quit"]:
+                    self._command(line.strip())
 
 
 class SimulatorProcess:
@@ -206,10 +236,11 @@ def free_udp_port() -> int:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, required=True)
-    ap.add_argument("--rate", type=float, default=700, help="telemetry messages per second")
+    ap.add_argument("--rate", type=float, default=700, help="telemetry messages per second from PX4")
+    ap.add_argument("--leaf-rate", type=float, default=50, help="telemetry messages per second from LeafFC")
     ap.add_argument("--tick-ms", type=float, default=1.0, help="send everything that is due once per tick")
     ap.add_argument("--params", type=int, default=996)
     ap.add_argument("--logs", type=int, default=200)
     ap.add_argument("--burst-rate", type=float, default=2000, help="reply messages per second")
     a = ap.parse_args()
-    Simulator(a.port, a.rate, a.tick_ms, a.params, a.logs, a.burst_rate).run()
+    Simulator(a.port, a.rate, a.tick_ms, a.params, a.logs, a.burst_rate, a.leaf_rate).run()
