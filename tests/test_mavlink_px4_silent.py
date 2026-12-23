@@ -1,0 +1,275 @@
+"""
+What petals may still send to LeafFC while PX4 is silent.
+
+Only messages that stop, hold, land or correct a status. Nothing that is
+refused may be sent later.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(__file__))
+
+from mavlink_sim import mav  # noqa: E402
+from test_mavlink_link_recovery import Link, make_proxy, wait_until  # noqa: E402
+
+ID = b"mission-1"
+
+
+def state(value):
+    return mav.MAVLink_leaf_set_mission_state_message(1, value, ID)
+
+
+def command(value):
+    return mav.MAVLink_leaf_do_qgc_mission_control_cmd_message(1, value, ID)
+
+
+def mission_heartbeat(status):
+    return mav.MAVLink_leaf_mission_heartbeat_message(status, 0, ID, 1, 0)
+
+
+def land():
+    return mav.MAVLink_leaf_do_land_message(1)
+
+
+def takeoff():
+    return mav.MAVLink_leaf_do_takeoff_message(1, 1.5)
+
+
+ALLOWED = {
+    "land": land(),
+    "emergency abort": mav.MAVLink_leaf_do_emergency_abort_message(1),
+    "heartbeat, running": mission_heartbeat(mav.LEAF_MISSION_STATE_RUNNING),
+    "heartbeat, idle": mission_heartbeat(mav.LEAF_MISSION_STATE_IDLE),
+    "command pause": command(mav.LEAF_MISSION_CONTROL_PAUSE),
+    "command abort": command(mav.LEAF_MISSION_CONTROL_ABORT),
+    "command land in place": command(mav.LEAF_MISSION_CONTROL_LAND_IN_PLACE),
+    "state paused mid step": state(mav.LEAF_MISSION_STATE_PAUSED_MID_STEP),
+    "state paused between steps": state(mav.LEAF_MISSION_STATE_PAUSED_BETWEEN_STEPS),
+    "state cancelled": state(mav.LEAF_MISSION_STATE_CANCELLED),
+    "state completed": state(mav.LEAF_MISSION_STATE_COMPLETED),
+    "state failed": state(mav.LEAF_MISSION_STATE_FAILED),
+    "state idle": state(mav.LEAF_MISSION_STATE_IDLE),
+    "state ready": state(mav.LEAF_MISSION_STATE_READY),
+}
+REFUSED = {
+    "state running": state(mav.LEAF_MISSION_STATE_RUNNING),
+    # LeafFC starts the mission on this one too, unless it is running already.
+    "state scheduled pause": state(mav.LEAF_MISSION_STATE_SCHEDULED_PAUSE),
+    "state safety": state(mav.LEAF_MISSION_STATE_SAFETY),
+    "state unknown": state(77),
+    "command resume": command(mav.LEAF_MISSION_CONTROL_RESUME),
+    "command return": command(mav.LEAF_MISSION_CONTROL_RETURN_TO_LAUNCH),
+    "command ready": command(mav.LEAF_MISSION_CONTROL_READY),
+    "command start": command(mav.LEAF_MISSION_CONTROL_START),
+    "command unknown": command(77),
+    "arm idle": mav.MAVLink_leaf_do_arm_idle_message(1, 1),
+    "disarm idle": mav.MAVLink_leaf_do_arm_idle_message(1, 0),
+    "arm": mav.MAVLink_leaf_do_arm_message(1, 1),
+    "disarm": mav.MAVLink_leaf_do_arm_message(1, 0),
+    "takeoff": takeoff(),
+    "set mode": mav.MAVLink_leaf_set_mode_message(1, mav.LEAF_MODE_MISSION),
+    "emergency return": mav.MAVLink_leaf_do_emergency_rtl_message(1),
+    "say to QGC": mav.MAVLink_leaf_say_to_qgc_message(1, b"hello"),
+    "PX4 command": mav.MAVLink_command_long_message(1, 1, 400, 0, 1, 0, 0, 0, 0, 0, 0),
+    "PX4 mode": mav.MAVLink_set_mode_message(1, 1, 0),
+    "PX4 parameter": mav.MAVLink_param_set_message(1, 1, b"SIM_0001", 1.0, 9),
+    "manual control": mav.MAVLink_manual_control_message(1, 0, 0, 0, 0, 0),
+    "not a message": "LEAF_DO_LAND",
+}
+
+
+class FakeMaster:
+    """A link that remembers what was sent on it."""
+
+    target_system = target_component = 1
+
+    def __init__(self):
+        self.mav = self
+        self.sent = []
+
+    def send(self, msg):
+        self.sent.append(msg)
+
+
+@pytest.fixture
+def proxy():
+    """PX4 is silent, LeafFC is heard. Nothing is written until flush()."""
+    proxy = make_proxy()
+    proxy.master = FakeMaster()
+    proxy.leaf_fc_connected = True
+    return proxy
+
+
+def flush(proxy):
+    """What the send thread does all the time."""
+    batches = {}
+    for key, queue in proxy._send.items():
+        while queue:
+            batches.setdefault(key, []).append(queue.popleft())
+    proxy._io_write_once(batches)
+    return proxy.master.sent if proxy.master else []
+
+
+# ----------------------------------------------------------- the allow-list
+
+@pytest.mark.parametrize("name", ALLOWED)
+def test_allowed_while_px4_is_silent(proxy, name):
+    proxy.send("mav", ALLOWED[name])
+    assert flush(proxy) == [ALLOWED[name]]
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_refused_while_px4_is_silent(proxy, name, caplog):
+    proxy.send("mav", REFUSED[name])
+    assert flush(proxy) == []
+    proxy.connected = True
+    assert flush(proxy) == [], "sent after PX4 came back"
+    lines = [r.getMessage() for r in caplog.records if "Refused" in r.getMessage()]
+    assert len(lines) == 1 and "PX4 is silent" in lines[0]
+
+
+def test_every_other_message_there_is_is_refused(proxy):
+    allowed = {msg.get_type() for msg in ALLOWED.values()}
+    for cls in mav.mavlink_map.values():
+        if cls.msgname not in allowed:
+            msg = cls.__new__(cls)
+            msg._type = cls.msgname
+            proxy.send("mav", msg)
+    assert flush(proxy) == []
+
+
+@pytest.mark.parametrize("name", [*ALLOWED, *REFUSED])
+def test_everything_is_sent_while_px4_is_heard(proxy, name):
+    msg = {**ALLOWED, **REFUSED}[name]
+    proxy.connected = True
+    proxy.leaf_fc_connected = False
+    proxy.send("mav", msg)
+    assert flush(proxy) == [msg]
+
+
+@pytest.mark.parametrize("lost", ["LeafFC too", "the link"])
+def test_nothing_is_sent_or_kept_when_nobody_is_heard(proxy, lost, caplog):
+    master = proxy.master
+    if lost == "the link":
+        proxy.master = None
+    else:
+        proxy.leaf_fc_connected = False
+    proxy.send("mav", land())
+    flush(proxy)
+    assert "Refused LEAF_DO_LAND" in caplog.text
+    proxy.master, proxy.connected, proxy.leaf_fc_connected = master, True, True
+    assert flush(proxy) == []
+
+
+# ------------------------------------------- nothing refused is sent later
+
+@pytest.mark.parametrize("interval", [None, 0.02])
+@pytest.mark.asyncio
+async def test_a_burst_that_began_refused_stays_refused(proxy, interval, caplog):
+    proxy._loop = asyncio.get_running_loop()
+    proxy.send("mav", takeoff(), burst_count=4, burst_interval=interval)
+    await asyncio.sleep(0.03)
+    flush(proxy)
+    proxy.connected = True
+    await asyncio.sleep(0.1)
+    assert flush(proxy) == []
+    assert caplog.text.count("Refused") == 1
+
+
+@pytest.mark.parametrize("name, copies", [("takeoff", 1), ("land", 4)])
+@pytest.mark.asyncio
+async def test_a_burst_overtaken_by_the_silence(proxy, name, copies, caplog):
+    proxy._loop = asyncio.get_running_loop()
+    proxy.connected = True
+    msg = {"takeoff": takeoff(), "land": land()}[name]
+    proxy.send("mav", msg, burst_count=4, burst_interval=0.05)
+    await asyncio.sleep(0.02)
+    assert flush(proxy) == [msg]
+
+    # PX4 goes silent and comes back before the next copy is due.
+    proxy.connected = False
+    proxy.connected = True
+    await asyncio.sleep(0.25)
+    assert flush(proxy) == [msg] * copies
+    assert caplog.text.count("Refused") == (0 if name == "land" else 1)
+
+
+def test_the_queue_is_cleared_when_px4_goes_silent(proxy):
+    """The send thread can be held up by a log download."""
+    proxy.connected = True
+    waiting = [takeoff(), land(), state(mav.LEAF_MISSION_STATE_RUNNING)]
+    for msg in waiting:
+        proxy.send("mav", msg)
+    proxy.connected = False
+    proxy.connected = True
+    assert flush(proxy) == [waiting[1]]
+
+
+@pytest.mark.asyncio
+async def test_a_message_the_send_thread_already_holds_is_refused(proxy):
+    proxy.connected = True
+    waiting = [takeoff(), land()]
+    with proxy._mav_lock:  # as a log download does
+        writing = asyncio.get_running_loop().run_in_executor(
+            None, proxy._io_write_once, {"mav": waiting})
+        await asyncio.sleep(0.1)
+        proxy.connected = False
+        proxy.connected = True
+    await writing
+    assert proxy.master.sent == [waiting[1]]
+
+
+@pytest.mark.asyncio
+async def test_an_allowed_message_does_not_wait_for_a_connection_attempt(proxy):
+    async with proxy._connect_lock:
+        proxy.send("mav", land())
+        assert len(flush(proxy)) == 1
+
+
+def test_repeated_refusals_do_not_flood_the_log(proxy, caplog):
+    caplog.set_level(logging.DEBUG)
+    for _ in range(50):
+        proxy.send("mav", takeoff())
+    proxy.send("mav", state(mav.LEAF_MISSION_STATE_RUNNING))
+    assert caplog.text.count("Refused LEAF_DO_TAKEOFF") == 1
+    assert caplog.text.count("Refused LEAF_SET_MISSION_STATE (state 2)") == 1
+
+
+# --------------------------------------------------------------- end to end
+
+@pytest.mark.asyncio
+async def test_pause_and_land_reach_leaf_fc_and_a_start_does_not():
+    async with Link() as link:
+        await link.lose_px4()
+        proxy = link.proxy
+        assert proxy.target_system == 1
+        paused = state(mav.LEAF_MISSION_STATE_PAUSED_MID_STEP)
+        running = state(mav.LEAF_MISSION_STATE_RUNNING)
+        expected = [["LEAF_SET_MISSION_STATE", 4]] * 4 + [["LEAF_DO_LAND", None]] * 4
+
+        proxy.send("mav", takeoff(), burst_count=4, burst_interval=0.1)
+        proxy.send("mav", running, burst_count=3, burst_interval=0.01)
+        proxy.send("mav", mav.MAVLink_leaf_do_arm_idle_message(1, 1), burst_count=4)
+        proxy.send("mav", paused, burst_count=4, burst_interval=0.02)
+        await asyncio.sleep(0.2)
+        proxy.send("mav", land(), burst_count=4, burst_interval=0.1)
+        assert await wait_until(lambda: len(link.sim.stats()["leaf_inbox"]) >= 8, 2)
+        assert link.sim.stats()["leaf_inbox"] == expected
+
+        # A burst that is under way when PX4 returns.
+        proxy.send("mav", takeoff(), burst_count=20, burst_interval=0.1)
+        link.sim.command("px4 on")
+        assert await wait_until(lambda: proxy.connected, 3)
+        await asyncio.sleep(1.0)
+        assert link.sim.stats()["leaf_inbox"] == expected
+
+        # With PX4 back, a new takeoff is sent as ever.
+        proxy.send("mav", takeoff())
+        assert await wait_until(
+            lambda: link.sim.stats()["leaf_inbox"][8:] == [["LEAF_DO_TAKEOFF", None]], 2)

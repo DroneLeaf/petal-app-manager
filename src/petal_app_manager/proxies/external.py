@@ -90,6 +90,35 @@ _FLOAT_TYPES = {
 # may be.
 PX4_ALIVE_MAX_AGE_S = 3.0
 
+# What petals may still send to LeafFC while PX4 is silent: only messages that
+# stop, hold, land or correct a status. Anything not listed here is refused.
+# Type -> None (always allowed) or (field, allowed values). The values are plain
+# numbers because an older leaf-pymavlink may lack some of the constants.
+ALLOWED_WHILE_PX4_SILENT: Dict[str, Optional[Tuple[str, frozenset]]] = {
+    "LEAF_DO_LAND": None,
+    "LEAF_DO_EMERGENCY_ABORT": None,
+    "LEAF_MISSION_HEARTBEAT": None,
+    "LEAF_DO_QGC_MISSION_CONTROL_CMD": ("cmd", frozenset({
+        0,  # PAUSE
+        2,  # ABORT
+        3,  # LAND_IN_PLACE
+    })),
+    # Not SCHEDULED_PAUSE (3): LeafFC starts the mission on it, as on RUNNING,
+    # unless the mission is running already.
+    "LEAF_SET_MISSION_STATE": ("state", frozenset({
+        0,  # IDLE
+        1,  # READY, starts nothing
+        4,  # PAUSED_MID_STEP
+        5,  # PAUSED_BETWEEN_STEPS
+        6,  # COMPLETED
+        7,  # FAILED
+        8,  # CANCELLED
+    })),
+}
+
+# The same refusal is logged once in this time.
+REFUSAL_LOG_INTERVAL_S = 1.0
+
 ParamSpec = Union[
     Any,                            # value only
     Tuple[Any, Union[str, int]],    # (value, "UINT16") or (value, MAV_PARAM_TYPE_INT32)
@@ -612,7 +641,9 @@ class MavLinkExternalProxy(ExternalProxy):
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._exe = ThreadPoolExecutor(max_workers=1, thread_name_prefix="MavLinkExternalProxy")
-        self.connected = False
+        self._connected = False
+        self._px4_silences = 0  # How often `connected` went from True to False
+        self._last_refusal_log: Dict[str, float] = {}
         # PX4's own heartbeats only, see _is_px4_heartbeat(). The clock of the
         # connection monitor, which moves it on during a log download.
         self._last_heartbeat_time = time.time()
@@ -794,6 +825,27 @@ class MavLinkExternalProxy(ExternalProxy):
             
         return False
         
+
+    @property
+    def connected(self) -> bool:
+        """True while PX4 is heard. Notices a silent PX4 10 to 15 s late."""
+        return self._connected
+
+    @connected.setter
+    def connected(self, value: bool) -> None:
+        lost = self._connected and not value
+        self._connected = value
+        if lost:
+            self._px4_silences += 1
+            # What still waits must not go out when PX4 is back.
+            for queue in list(self._send.values()):
+                for _ in range(len(queue)):
+                    try:
+                        msg = queue.popleft()
+                    except IndexError:  # the send thread took the rest
+                        break
+                    if not self._refused(msg):
+                        queue.append(msg)
 
     @property
     def px4_alive(self) -> bool:
@@ -1213,23 +1265,79 @@ class MavLinkExternalProxy(ExternalProxy):
         
         return []
 
+    def send(self, key: str, msg: Any, burst_count: Optional[int] = None,
+             burst_interval: Optional[float] = None) -> None:
+        """Enqueue *msg* for transmission, see :py:meth:`ExternalProxy.send`.
+
+        While PX4 is silent only ``ALLOWED_WHILE_PX4_SILENT`` is sent. The rest
+        is refused: logged, dropped and not sent later.
+        """
+        if not self._refused(msg):
+            super().send(key, msg, burst_count, burst_interval)
+
+    async def _send_burst(self, key: str, msg: Any, count: int, interval: float) -> None:
+        """Send a burst. Once a copy is refused, so are all that follow."""
+        silences = self._px4_silences
+        for i in range(count):
+            if self._refused(msg, silences):
+                return
+            super().send(key, msg)
+            if i < count - 1:
+                await asyncio.sleep(interval)
+
+    def _refused(self, msg: Any, silences: Optional[int] = None) -> bool:
+        """True, and logged, if *msg* must not be sent now.
+
+        *silences* is ``_px4_silences`` from when *msg* was accepted. If PX4 went
+        silent since then, *msg* is refused even when PX4 is back.
+        """
+        overtaken = silences is not None and silences != self._px4_silences
+        if self.master and self.connected and not overtaken:
+            return False
+
+        name = msg.get_type() if hasattr(msg, "get_type") else type(msg).__name__
+        allowed = name in ALLOWED_WHILE_PX4_SILENT
+        if allowed and ALLOWED_WHILE_PX4_SILENT[name]:
+            field, values = ALLOWED_WHILE_PX4_SILENT[name]
+            value = getattr(msg, field, None)
+            allowed = value in values
+            name = f"{name} ({field} {value})"
+
+        if not self.master:
+            why = "the MAVLink link is not open"
+        elif self.connected:
+            why = None if allowed else "PX4 went silent after it was accepted"
+        elif not self.leaf_fc_connected:
+            why = "neither PX4 nor LeafFC is heard"
+        else:
+            why = None if allowed else "PX4 is silent"
+        if why is None:
+            return False
+
+        now = time.monotonic()
+        if now - self._last_refusal_log.get(name, float("-inf")) >= REFUSAL_LOG_INTERVAL_S:
+            self._last_refusal_log[name] = now
+            self._log.warning("Refused %s: %s", name, why)
+        return True
+
     def _io_write_once(self, batches):
         """Send queued MAVLink messages."""
-        if not self.master or not self.connected:
-            return
-            
+        silences = self._px4_silences
         for key, msgs in batches.items():
             for msg in msgs:
                 try:
                     msg_type = msg.get_type() if hasattr(msg, 'get_type') else 'UNKNOWN'
                     msg_id = msg.get_msgId() if hasattr(msg, 'get_msgId') else 'N/A'
                     
+                    with self._mav_lock:
+                        # Checked here because waiting for the lock can take long
+                        if self._refused(msg, silences):
+                            continue
+                        self.master.mav.send(msg)
+
                     # Only log if rate limiting allows
                     if self._should_log_message(msg_type):
                         self._log_msgs.info(f"📤 MAVLink TX: {msg_type} (ID: {msg_id}) - {msg}")
-                    
-                    with self._mav_lock:
-                        self.master.mav.send(msg)
                 except (OSError, socket.error) as e:
                     if e.errno in [errno.EBADF, errno.ECONNRESET, errno.ECONNREFUSED, errno.EPIPE]:
                         self._log_msgs.debug(f"MAVLink connection lost during write: {e}")

@@ -13,7 +13,8 @@ Commands on stdin, one per line:
     other on | other off    start / stop the heartbeat of a program that
                         pymavlink takes for a vehicle, from system 7
     echo on | echo off  send received heartbeats back, as a router may do
-    stats               print one JSON line with counters
+    stats               print one JSON line with counters, and the LEAF_*
+                        messages received so far as [type, command field]
     quit
 
 Run by hand:  python tests/mavlink_sim.py --port 14551 --rate 700
@@ -56,6 +57,7 @@ class Simulator:
         self.running = True
         self.sent = Counter()
         self.received = Counter()
+        self.leaf_inbox: list[list] = []
         self.reply: deque[bytes] = deque()
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -124,6 +126,10 @@ class Simulator:
                 return
             for msg in self.rx.parse_buffer(data) or []:
                 self.received[msg.get_type()] += 1
+                if msg.get_type().startswith("LEAF_"):
+                    fields = msg.to_dict()
+                    self.leaf_inbox.append([msg.get_type(), next(
+                        (fields[f] for f in ("state", "cmd", "mission_status") if f in fields), None)])
                 if self.echo_on and msg.get_type() == "HEARTBEAT":
                     self._send(bytes(msg.get_msgbuf()), "echo")
                 if self.px4_on:
@@ -160,7 +166,8 @@ class Simulator:
         elif line in ("echo off", "echo on"):
             self.echo_on = line == "echo on"
         elif line == "stats":
-            print(json.dumps({"sent": self.sent, "received": self.received}), flush=True)
+            print(json.dumps({"sent": self.sent, "received": self.received,
+                              "leaf_inbox": self.leaf_inbox}), flush=True)
         elif line == "quit":
             self.running = False
 
