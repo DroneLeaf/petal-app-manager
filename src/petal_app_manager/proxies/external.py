@@ -1115,15 +1115,26 @@ class MavLinkExternalProxy(ExternalProxy):
 
     # ------------------- I/O primitives --------------------- #
     def _io_read_once(self, timeout: float = 0.0) -> List[Tuple[str, Any]]:
-        if not self.master or not self.connected:
+        if not self.master or self._connect_lock.locked():
+            # Nothing to read, or a connection attempt is reading the link.
+            time.sleep(timeout)
             return []
+
+        # While disconnected, listen for heartbeats only: the first one brings
+        # the link back. Do not block then, because connection attempts are put
+        # off for as long as they see _mav_lock held.
+        connected = self.connected
 
         # One message per call: collecting until the link goes quiet never ends
         # on a busy link, and nothing (heartbeats included) is handled meanwhile.
         try:
             with self._mav_lock:
-                msg = self.master.recv_match(blocking=True, timeout=timeout)
+                msg = self.master.recv_match(blocking=connected, timeout=timeout)
             if msg is None:
+                if not connected:
+                    time.sleep(timeout)
+                return []
+            if not connected and msg.get_type() != "HEARTBEAT":
                 return []
 
             return [
