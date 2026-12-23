@@ -1,8 +1,8 @@
 """
 What petals may still send to LeafFC while PX4 is silent.
 
-Only messages that stop, hold, land or correct a status. Nothing that is
-refused may be sent later.
+Only messages that stop, hold, land or correct a status, and a little text for
+the operator. Nothing that is refused may be sent later.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(__file__))
 
 from mavlink_sim import mav  # noqa: E402
-from petal_app_manager.proxies.external import ExternalProxy  # noqa: E402
+from petal_app_manager.proxies.external import SAY_TO_QGC_MAX_PER_S, ExternalProxy  # noqa: E402
 from test_mavlink_link_recovery import Link, make_proxy, wait_until  # noqa: E402
 
 ID = b"mission-1"
@@ -43,6 +43,10 @@ def takeoff():
     return mav.MAVLink_leaf_do_takeoff_message(1, 1.5)
 
 
+def text():
+    return mav.MAVLink_leaf_say_to_qgc_message(1, b"hello")
+
+
 ALLOWED = {
     "land": land(),
     "emergency abort": mav.MAVLink_leaf_do_emergency_abort_message(1),
@@ -58,6 +62,7 @@ ALLOWED = {
     "state failed": state(mav.LEAF_MISSION_STATE_FAILED),
     "state idle": state(mav.LEAF_MISSION_STATE_IDLE),
     "state ready": state(mav.LEAF_MISSION_STATE_READY),
+    "text for the operator": text(),
 }
 REFUSED = {
     "state running": state(mav.LEAF_MISSION_STATE_RUNNING),
@@ -77,7 +82,6 @@ REFUSED = {
     "takeoff": takeoff(),
     "set mode": mav.MAVLink_leaf_set_mode_message(1, mav.LEAF_MODE_MISSION),
     "emergency return": mav.MAVLink_leaf_do_emergency_rtl_message(1),
-    "say to QGC": mav.MAVLink_leaf_say_to_qgc_message(1, b"hello"),
     "PX4 command": mav.MAVLink_command_long_message(1, 1, 400, 0, 1, 0, 0, 0, 0, 0, 0),
     "PX4 mode": mav.MAVLink_set_mode_message(1, 1, 0),
     "PX4 parameter": mav.MAVLink_param_set_message(1, 1, b"SIM_0001", 1.0, 9),
@@ -173,6 +177,32 @@ def test_nothing_is_kept_when_there_is_no_link(proxy, caplog):
     assert "Refused LEAF_DO_LAND: the MAVLink link is not open" in caplog.text
     proxy.master, proxy.connected = master, True
     assert flush(proxy) == []
+
+
+def test_text_for_the_operator_cannot_flood_the_link(proxy, caplog):
+    for _ in range(10):
+        proxy.send("mav", text(), burst_count=3)
+        for msg in (land(), state(mav.LEAF_MISSION_STATE_PAUSED_MID_STEP),
+                    mission_heartbeat(mav.LEAF_MISSION_STATE_IDLE),
+                    mav.MAVLink_leaf_do_emergency_abort_message(1)):
+            proxy.send("mav", msg)
+    kinds = [msg.get_type() for msg in flush(proxy)]
+    assert kinds.count("LEAF_SAY_TO_QGC") == SAY_TO_QGC_MAX_PER_S == 2
+    assert len(kinds) == 2 + 40, "another message was held back too"
+    assert caplog.text.count("Refused LEAF_SAY_TO_QGC") == 1
+
+    # What was dropped is not sent later, and new text passes a second later.
+    proxy.master.sent.clear()
+    time.sleep(1.05)
+    assert flush(proxy) == []
+    proxy.send("mav", text())
+    assert len(flush(proxy)) == 1
+
+
+def test_text_for_the_operator_is_not_limited_while_px4_is_heard(proxy):
+    proxy.connected = True
+    proxy.send("mav", text(), burst_count=10)
+    assert len(flush(proxy)) == 10
 
 
 # ------------------------------------------- nothing refused is sent later

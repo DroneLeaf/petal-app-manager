@@ -382,12 +382,13 @@ station or another program.
   this before you start motion. An older Petal App Manager does not have it.
 
 While ``connected`` is ``False``, ``send()`` passes only messages that stop, hold,
-land or correct a status:
+land or correct a status, and text for the operator:
 
 - ``LEAF_DO_LAND``, ``LEAF_DO_EMERGENCY_ABORT``, ``LEAF_MISSION_HEARTBEAT``
 - ``LEAF_DO_QGC_MISSION_CONTROL_CMD`` with ``PAUSE``, ``ABORT`` or ``LAND_IN_PLACE``
 - ``LEAF_SET_MISSION_STATE`` with ``IDLE``, ``READY``, ``PAUSED_MID_STEP``,
   ``PAUSED_BETWEEN_STEPS``, ``COMPLETED``, ``FAILED`` or ``CANCELLED``
+- ``LEAF_SAY_TO_QGC``, text for the operator: at most 2 per second, more are dropped
 
 Everything else is refused: a line in the log says what and why, ``send()`` raises
 nothing, and the message is not sent later. The list is ``ALLOWED_WHILE_PX4_SILENT``

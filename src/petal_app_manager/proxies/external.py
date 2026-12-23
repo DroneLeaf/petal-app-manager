@@ -92,7 +92,8 @@ _FLOAT_TYPES = {
 PX4_ALIVE_MAX_AGE_S = 3.0
 
 # What petals may still send to LeafFC while PX4 is silent: only messages that
-# stop, hold, land or correct a status. Anything not listed here is refused.
+# stop, hold, land or correct a status, and text for the operator. Anything not
+# listed here is refused.
 # Type -> None (always allowed) or (field, allowed values). The values are plain
 # numbers because an older leaf-pymavlink may lack some of the constants.
 ALLOWED_WHILE_PX4_SILENT: Dict[str, Optional[Tuple[str, frozenset]]] = {
@@ -115,7 +116,12 @@ ALLOWED_WHILE_PX4_SILENT: Dict[str, Optional[Tuple[str, frozenset]]] = {
         7,  # FAILED
         8,  # CANCELLED
     })),
+    "LEAF_SAY_TO_QGC": None,  # Few only, see SAY_TO_QGC_MAX_PER_S
 }
+
+# While PX4 is silent: how many LEAF_SAY_TO_QGC are sent within one second. More
+# are dropped, because LeafFC's own traffic comes first.
+SAY_TO_QGC_MAX_PER_S = 2
 
 # The same refusal is logged once in this time.
 REFUSAL_LOG_INTERVAL_S = 1.0
@@ -651,6 +657,8 @@ class MavLinkExternalProxy(ExternalProxy):
         self._connected = False
         self._px4_silences = 0  # How often `connected` went from True to False
         self._last_refusal_log: Dict[str, float] = {}
+        # When the last LEAF_SAY_TO_QGC were sent while PX4 was silent
+        self._say_times: Deque[float] = deque(maxlen=SAY_TO_QGC_MAX_PER_S)
         # PX4's own heartbeats only, see _is_px4_heartbeat(). The clock of the
         # connection monitor, which moves it on during a log download.
         self._last_heartbeat_time = time.time()
@@ -1300,12 +1308,26 @@ class MavLinkExternalProxy(ExternalProxy):
             why = "PX4 went silent after it was accepted"
         else:
             why = "PX4 is silent"
+        self._log_refusal(name, why)
+        return True
 
+    def _too_much_text(self, msg_type: str) -> bool:
+        """True, and logged, if *msg_type* is LEAF_SAY_TO_QGC and PX4 is silent and
+        ``SAY_TO_QGC_MAX_PER_S`` were sent in the last second. Counts what passes."""
+        if msg_type != "LEAF_SAY_TO_QGC" or self.connected:
+            return False
+        now = time.monotonic()
+        if len(self._say_times) == SAY_TO_QGC_MAX_PER_S and now - self._say_times[0] < 1.0:
+            self._log_refusal(msg_type, f"more than {SAY_TO_QGC_MAX_PER_S} per second while PX4 is silent")
+            return True
+        self._say_times.append(now)
+        return False
+
+    def _log_refusal(self, name: str, why: str) -> None:
         now = time.monotonic()
         if now - self._last_refusal_log.get(name, float("-inf")) >= REFUSAL_LOG_INTERVAL_S:
             self._last_refusal_log[name] = now
             self._log.warning("Refused %s: %s", name, why)
-        return True
 
     def _io_write_once(self, batches):
         """Send queued MAVLink messages."""
@@ -1317,7 +1339,7 @@ class MavLinkExternalProxy(ExternalProxy):
                     
                     with self._mav_lock:
                         # Checked here because waiting for the lock can take long
-                        if self._refused(msg, silences):
+                        if self._refused(msg, silences) or self._too_much_text(msg_type):
                             continue
                         self.master.mav.send(msg)
 
