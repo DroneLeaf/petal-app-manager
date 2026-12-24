@@ -397,6 +397,12 @@ in ``proxies/external.py``.
 A message on the list is sent whether LeafFC is heard or not, as long as the link is
 open. ``send()`` does not tell you whether it arrived.
 
+What starts motion or arms is dropped, with a line in the log, if it could not be sent
+within 1 second, for example because a log download kept the link: every ``LEAF_``
+message that is not on the list, and commands, modes and setpoints for PX4. ``send()`` has
+returned by then, so check that LeafFC reports what you asked for. A message on the list
+is sent however long it waited.
+
 When nothing is heard any more, the link is reopened. The address LeafFC was last heard
 at is kept, so a landing can still reach it if only receiving fails. If LeafFC or
 mavlink-router has a new address meanwhile, the landing is lost until LeafFC is heard

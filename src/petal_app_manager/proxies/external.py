@@ -135,6 +135,15 @@ ALLOWED_WHILE_PX4_SILENT: Dict[str, Optional[Tuple[str, frozenset]]] = {
     "LEAF_SAY_TO_QGC": None,  # Few only, see SAY_TO_QGC_MAX_PER_S
 }
 
+# What may start motion or arm is sent within this time or not at all. It can wait
+# behind a log download for minutes, and nobody expects a takeoff then. These are
+# LeafFC's messages that are not in ALLOWED_WHILE_PX4_SILENT, and commands to PX4.
+MOTION_MAX_WAIT_S = 1.0
+PX4_COMMAND_TYPES = frozenset({
+    "COMMAND_LONG", "COMMAND_INT", "SET_MODE", "MANUAL_CONTROL", "RC_CHANNELS_OVERRIDE",
+    "SET_POSITION_TARGET_LOCAL_NED", "SET_POSITION_TARGET_GLOBAL_INT", "SET_ATTITUDE_TARGET",
+})
+
 # While PX4 is silent: how many LEAF_SAY_TO_QGC are sent within one second. More
 # are dropped, because LeafFC's own traffic comes first.
 SAY_TO_QGC_MAX_PER_S = 2
@@ -629,6 +638,7 @@ class _Accepted(NamedTuple):
     """A message in the send queue of :class:`MavLinkExternalProxy`."""
     msg: Any
     silences: int  # How often PX4 had gone silent when send() accepted it
+    expires: float  # time.monotonic() after which it is not sent if it starts motion
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1381,22 +1391,26 @@ class MavLinkExternalProxy(ExternalProxy):
         """Enqueue *msg* for transmission, see :py:meth:`ExternalProxy.send`.
 
         While PX4 is silent only ``ALLOWED_WHILE_PX4_SILENT`` is sent. The rest
-        is refused: logged, dropped and not sent later.
+        is refused: logged, dropped and not sent later. The same goes for what
+        starts motion or arms and waited longer than ``MOTION_MAX_WAIT_S``.
         """
         silences = self._px4_silences
-        if not self._refused(msg, silences):
-            super().send(key, _Accepted(msg, silences), burst_count, burst_interval)
+        burst = max(0, (burst_count or 1) - 1) * (burst_interval or 0.0)
+        expires = time.monotonic() + MOTION_MAX_WAIT_S + burst
+        if not self._refused(msg, silences, expires):
+            super().send(key, _Accepted(msg, silences, expires), burst_count, burst_interval)
 
-    def _refused(self, msg: Any, silences: int) -> bool:
+    def _refused(self, msg: Any, silences: int, expires: float) -> bool:
         """True, and logged, if *msg* must not be sent now.
 
         *silences* is ``_px4_silences`` from when *msg* was accepted. If PX4 went
         silent since then, *msg* is refused even when PX4 is back.
         """
-        if self.master and self.connected and silences == self._px4_silences:
+        in_time = time.monotonic() <= expires
+        if in_time and self.master and self.connected and silences == self._px4_silences:
             return False
 
-        name = msg.get_type() if hasattr(msg, "get_type") else type(msg).__name__
+        name = msg_type = msg.get_type() if hasattr(msg, "get_type") else type(msg).__name__
         allowed = name in ALLOWED_WHILE_PX4_SILENT
         if allowed and ALLOWED_WHILE_PX4_SILENT[name]:
             field, values = ALLOWED_WHILE_PX4_SILENT[name]
@@ -1407,8 +1421,13 @@ class MavLinkExternalProxy(ExternalProxy):
         # Allowed also when LeafFC is not heard: maybe only our receiving fails.
         if self.master and allowed:
             return False
+        late = not in_time and (msg_type.startswith("LEAF_") or msg_type in PX4_COMMAND_TYPES)
+        if not late and self.master and self.connected and silences == self._px4_silences:
+            return False
         if not self.master:
             why = "the MAVLink link is not open"
+        elif late:
+            why = f"it waited more than {MOTION_MAX_WAIT_S:g} s to be sent"
         elif self.connected:
             why = "PX4 went silent after it was accepted"
         else:
@@ -1437,14 +1456,14 @@ class MavLinkExternalProxy(ExternalProxy):
     def _io_write_once(self, batches):
         """Send queued MAVLink messages."""
         for key, msgs in batches.items():
-            for msg, silences in msgs:
+            for msg, silences, expires in msgs:
                 try:
                     msg_type = msg.get_type() if hasattr(msg, 'get_type') else 'UNKNOWN'
                     msg_id = msg.get_msgId() if hasattr(msg, 'get_msgId') else 'N/A'
                     
                     with self._mav_lock:
                         # Checked here because waiting for the lock can take long
-                        if self._refused(msg, silences) or self._too_much_text(msg_type):
+                        if self._refused(msg, silences, expires) or self._too_much_text(msg_type):
                             continue
                         self.master.mav.send(msg)
 

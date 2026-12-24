@@ -114,7 +114,7 @@ class MockExternalProxy(MavLinkExternalProxy):
     def _io_write_once(self, batches):
         # Store sent messages for verification
         for key, msgs in batches.items():
-            self.sent_messages[key].extend(msg for msg, _silences in msgs)
+            self.sent_messages[key].extend(msg for msg, *_ in msgs)
     
     def simulate_receive(self, key: str, msg: str):
         """Simulate receiving a message."""
@@ -472,7 +472,7 @@ async def test_burst_interval_real_world_scenario():
     def timed_io_write_once(batches):
         timestamp = time.time()
         for key, msgs in batches.items():
-            for msg, _silences in msgs:
+            for msg, *_ in msgs:
                 sent_messages_with_time.append((timestamp, key, msg))
         return original_io_write_once(batches)
     

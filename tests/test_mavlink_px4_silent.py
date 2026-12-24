@@ -468,3 +468,56 @@ def test_a_tcp_endpoint_still_works():
             peer.settimeout(2)
             assert peer.recv(1000)
         master.close()
+
+
+# ------------------------------------------------------------- waited too long
+
+def command_long(cmd, param1=0):
+    return mav.MAVLink_command_long_message(1, 1, cmd, 0, param1, 0, 0, 0, 0, 0, 0)
+
+
+STARTS = {name: msg for name, msg in REFUSED.items()
+          if hasattr(msg, "get_type") and msg.get_type().startswith("LEAF_")}
+STARTS["arm PX4"] = command_long(mav.MAV_CMD_COMPONENT_ARM_DISARM, 1)
+STARTS["PX4 mode"] = mav.MAVLink_set_mode_message(1, 1, 0)
+
+
+@pytest.fixture
+def late(proxy, monkeypatch):
+    """Send *messages*, wait, and give back what then goes out. PX4 is there all the time."""
+    proxy.connected = True
+    now = [100.0]
+    monkeypatch.setattr("petal_app_manager.proxies.external.time.monotonic", lambda: now[0])
+
+    def send(*messages, wait, **burst):
+        for msg in messages:
+            proxy.send("mav", msg, **burst)
+        now[0] += wait
+        before = len(proxy.master.sent)
+        return flush(proxy)[before:]
+    return send
+
+
+@pytest.mark.parametrize("name", STARTS)
+def test_what_starts_motion_is_dropped_after_a_second_in_the_queue(late, name, caplog):
+    assert late(STARTS[name], wait=1.1) == []
+    assert "it waited more than 1" in caplog.text
+    assert late(wait=0) == []  # and it does not come later
+    assert late(STARTS[name], wait=0.5) == [STARTS[name]]
+
+
+def test_what_stops_or_only_asks_is_sent_however_long_it_waited(late):
+    others = [mav.MAVLink_param_request_read_message(1, 1, b"MAV_SYS_ID", -1)]
+    for msg in [*ALLOWED.values(), *others]:
+        assert late(msg, wait=600) == [msg]
+
+
+@pytest.mark.asyncio
+async def test_a_long_burst_is_not_cut_short(proxy):
+    proxy._loop = asyncio.get_running_loop()
+    proxy.connected = True
+    proxy.send("mav", takeoff(), burst_count=4, burst_interval=0.4)
+    for copies in range(1, 5):
+        await asyncio.sleep(0.02)
+        assert len(flush(proxy)) == copies
+        await asyncio.sleep(0.38)
