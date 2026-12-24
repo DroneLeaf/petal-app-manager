@@ -79,6 +79,8 @@ class MockMavlink:
             if self._px4_time_msg is not None:
                 return self._px4_time_msg
             return None
+        if blocking and timeout:
+            time.sleep(timeout)  # as the real one: without it the reader thread spins
         return None
     
     def close(self):
@@ -250,6 +252,31 @@ def _patch_pymavlink(px4_time_msg=None):
     p_mod3 = patch.object(_px, "_BlockingParser", MockBlockingParser)
     
     return p_pkg, p_mod1, p_mod2, p_mod3
+
+
+@pytest.fixture(autouse=True)
+def stop_leftover_threads(monkeypatch):
+    """End the I/O threads of every proxy that a test started and did not stop.
+
+    Left running, they take the processor from the tests that come after.
+    """
+    started = []
+    start = MavLinkExternalProxy.start
+
+    async def remember(self):
+        started.append(self)
+        await start(self)
+
+    monkeypatch.setattr(MavLinkExternalProxy, "start", remember)
+    yield
+    for proxy in started:
+        threads = proxy._io_thread_send, proxy._io_thread_recv
+        proxy._send_running.clear()
+        proxy._recv_running.clear()
+        for thread in threads:
+            if thread:
+                thread.join(timeout=5)
+                assert not thread.is_alive(), "an I/O thread did not end"
 
 
 async def build_proxy(px4_time_msg=None) -> MavLinkExternalProxy:
