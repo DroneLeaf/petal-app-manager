@@ -234,7 +234,7 @@ async def test_a_burst_overtaken_by_the_silence(proxy, name, copies, caplog):
     # PX4 goes silent and comes back before the next copy is due.
     proxy.connected = False
     proxy.connected = True
-    await asyncio.sleep(0.25)
+    await asyncio.gather(*proxy._burst_tasks)
     assert flush(proxy) == [msg] * copies
     assert caplog.text.count("Refused") == (0 if name == "land" else 1)
 
