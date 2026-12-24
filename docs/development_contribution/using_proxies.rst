@@ -397,6 +397,11 @@ in ``proxies/external.py``.
 A message on the list is sent whether LeafFC is heard or not, as long as the link is
 open. ``send()`` does not tell you whether it arrived.
 
+When nothing is heard any more, the link is reopened. The address LeafFC was last heard
+at is kept, so a landing can still reach it if only receiving fails. If LeafFC or
+mavlink-router has a new address meanwhile, the landing is lost until LeafFC is heard
+again.
+
 .. warning::
 
    Install this version together with the petal-leafsdk version that holds the start

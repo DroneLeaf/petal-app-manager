@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import socket
 import sys
 import time
 
@@ -16,9 +17,9 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from mavlink_sim import mav  # noqa: E402
+from mavlink_sim import SimulatorProcess, free_udp_port, mav  # noqa: E402
 from petal_app_manager.proxies.external import SAY_TO_QGC_MAX_PER_S, ExternalProxy  # noqa: E402
-from test_mavlink_link_recovery import Link, make_proxy, wait_until  # noqa: E402
+from test_mavlink_link_recovery import Link, heartbeat, make_proxy, wait_until  # noqa: E402
 
 ID = b"mission-1"
 
@@ -344,3 +345,126 @@ async def test_pause_and_land_reach_leaf_fc_and_a_start_does_not():
         proxy.send("mav", takeoff())
         assert await wait_until(
             lambda: link.sim.stats()["leaf_inbox"][8:] == [["LEAF_DO_TAKEOFF", None]], 2)
+
+
+# ------------------------------------------------------- the link was reopened
+
+LAND_ARRIVED = [["LEAF_DO_LAND", None]]
+
+
+async def reopened(link, commands=("px4 off", "leaf off")):
+    """Stop all that arrives, and wait until the socket has been opened again."""
+    assert await wait_until(lambda: link.proxy.connected and link.proxy.leaf_fc_connected, 8)
+    for line in commands:
+        link.sim.command(line)
+    before = len(link.sockets)
+    assert await wait_until(lambda: len(link.sockets) > before and link.proxy.master is link.sockets[-1], 10)
+
+
+@pytest.mark.asyncio
+async def test_a_landing_reaches_leaf_fc_when_nothing_arrives_any_more():
+    async with Link() as link:
+        await reopened(link)
+        link.proxy.send("mav", land())
+        assert await wait_until(lambda: link.sim.stats()["leaf_inbox"] == LAND_ARRIVED, 2)
+        assert not link.proxy.connected
+
+
+@pytest.mark.asyncio
+async def test_a_ground_station_heard_first_does_not_take_over():
+    async with Link() as link:
+        await reopened(link)
+        address = link.proxy._leaf_fc_address
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as station:
+            station.sendto(heartbeat(255, 190, mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID).get_msgbuf(),
+                           ("127.0.0.1", link.port))
+            assert await wait_until(lambda: len(link.proxy.master.clients) == 2, 2)
+            assert link.proxy._leaf_fc_address == address
+            link.proxy.send("mav", land())
+            assert await wait_until(lambda: link.sim.stats()["leaf_inbox"] == LAND_ARRIVED, 2)
+
+            # Nor after the next reopening: only LeafFC's address is kept.
+            before = len(link.sockets)
+            assert await wait_until(lambda: len(link.sockets) > before, 10)
+            assert link.sockets[-1].clients == {address}
+
+
+@pytest.mark.asyncio
+async def test_leaf_fc_at_a_new_address_replaces_the_old_one():
+    async with Link() as link:
+        await reopened(link)
+        old = link.proxy._leaf_fc_address
+        with SimulatorProcess(link.port, rate=200) as other:
+            assert await wait_until(lambda: link.proxy._leaf_fc_address != old, 3)
+            assert old not in link.proxy.master.clients
+            assert await wait_until(lambda: link.proxy.connected and link.proxy.leaf_fc_connected, 8)
+            before = len(link.sockets)
+            other.command("px4 off")
+            other.command("leaf off")
+            assert await wait_until(lambda: len(link.sockets) > before
+                                    and link.proxy.master is link.sockets[-1], 10)
+            link.proxy.send("mav", land())
+            assert await wait_until(lambda: other.stats()["leaf_inbox"] == LAND_ARRIVED, 2)
+            assert link.sim.stats()["leaf_inbox"] == []
+
+
+def leaf_heartbeat():
+    fields = mav.MAVLink_leaf_heartbeat_message
+    msg = fields(*[b"" if kind == "char" else 0 for kind in fields.fieldtypes])
+    return msg.pack(mav.MAVLink(None, srcSystem=1, srcComponent=191))
+
+
+def test_the_address_is_leaf_fcs_when_messages_wait_in_the_buffer():
+    """pymavlink takes one message per read. The next datagram, of another
+    program, is then read before LeafFC's second message is."""
+    port = free_udp_port()
+    proxy = make_proxy(port)
+    master = proxy._create_mavlink_connection()
+    station_heartbeat = heartbeat(255, 190, mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID).get_msgbuf()
+    with (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as leaf,
+          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as station):
+        leaf.sendto(bytes(station_heartbeat) + leaf_heartbeat(), ("127.0.0.1", port))
+        station.sendto(station_heartbeat, ("127.0.0.1", port))
+        while master.recv_match() is not None:
+            pass
+        assert proxy._leaf_fc_address is None
+
+        leaf.sendto(leaf_heartbeat(), ("127.0.0.1", port))
+        assert master.recv_match().get_type() == "LEAF_HEARTBEAT"
+        assert proxy._leaf_fc_address[1] == leaf.getsockname()[1]
+    master.close()
+
+
+def test_udpout_keeps_its_fixed_address():
+    port = free_udp_port()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as router:
+        router.bind(("127.0.0.1", port))
+        router.settimeout(2)
+        proxy = make_proxy()
+        proxy.endpoint = f"udpout:127.0.0.1:{port}"
+        proxy._leaf_fc_address = ("127.0.0.1", 1)
+        master = proxy._create_mavlink_connection()
+        master.mav.send(land())
+        _, sender = router.recvfrom(1000)
+        router.sendto(leaf_heartbeat(), sender)
+        assert master.recv_match(blocking=True, timeout=2).get_type() == "LEAF_HEARTBEAT"
+        assert not master.clients
+        master.mav.send(land())
+        assert router.recvfrom(1000)[1] == sender
+        master.close()
+
+
+def test_a_tcp_endpoint_still_works():
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        proxy = make_proxy()
+        proxy.endpoint = f"tcp:127.0.0.1:{server.getsockname()[1]}"
+        proxy._leaf_fc_address = ("127.0.0.1", 1)
+        master = proxy._create_mavlink_connection()
+        peer, _ = server.accept()
+        with peer:
+            peer.sendall(leaf_heartbeat())
+            assert master.recv_match(blocking=True, timeout=2).get_type() == "LEAF_HEARTBEAT"
+            master.mav.send(land())
+            peer.settimeout(2)
+            assert peer.recv(1000)
+        master.close()

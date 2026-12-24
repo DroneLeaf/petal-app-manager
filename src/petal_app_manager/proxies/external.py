@@ -632,6 +632,26 @@ class _Accepted(NamedTuple):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+class _SenderNotingSocket:
+    """The UDP server socket of a pymavlink link, which also notes who sent the
+    message that is being read. pymavlink does not tell."""
+
+    def __init__(self, master):
+        self._socket = master.port
+        self._mav = master.mav
+        self.sender: Tuple[str, int] | None = None
+
+    def __getattr__(self, name):
+        return getattr(self._socket, name)
+
+    def recvfrom(self, *args):
+        data, address = self._socket.recvfrom(*args)
+        # With something left in the buffer, the next message is not of this
+        # datagram, and nobody can say whose it is.
+        self.sender = None if self._mav.buf_len() else address
+        return data, address
+
+
 class MavLinkExternalProxy(ExternalProxy):
     """
     Threaded MAVLink driver using `pymavlink`.
@@ -704,6 +724,9 @@ class MavLinkExternalProxy(ExternalProxy):
         self._last_leaf_fc_heartbeat_time = time.time()
         # (system, component) that LeafFC sends as, learned from LEAF_HEARTBEAT.
         self._leaf_fc_source: Tuple[int, int] | None = None
+        # (host, port) that LeafFC's messages come from, learned from LEAF_HEARTBEAT.
+        # Only on a UDP server endpoint, see _restore_leaf_fc_address().
+        self._leaf_fc_address: Tuple[str, int] | None = None
         self._connection_check_interval = 5.0  # Check connection every 5 seconds
         self._heartbeat_timeout = 10.0  # Consider disconnected if no heartbeat for 60s
         self._leaf_fc_heartbeat_timeout = 5.0  # Consider Leaf FC disconnected if no heartbeat for 30s
@@ -1048,6 +1071,7 @@ class MavLinkExternalProxy(ExternalProxy):
             source_component=self.source_component_id
         )
         self._restore_target(master)
+        self._restore_leaf_fc_address(master)
         master.message_hooks.append(self._on_link_message)
         return master
     
@@ -1076,6 +1100,30 @@ class MavLinkExternalProxy(ExternalProxy):
         master.target_system = self._autopilot_system_id or 0
         master.target_component = self._autopilot_component_id or 0
 
+    def _restore_leaf_fc_address(self, master) -> None:
+        """Let a reopened UDP server socket send to LeafFC at once.
+
+        Such a socket (``udp:``, ``udpin:``) sends to every address it has heard,
+        so a new one sends nowhere, and a landing would be lost if only receiving
+        fails. Other endpoints have a fixed peer and need nothing.
+        """
+        if not getattr(master, "udp_server", False):
+            return
+        master.port = _SenderNotingSocket(master)
+        if self._leaf_fc_address:
+            master.clients.add(self._leaf_fc_address)
+            master.clients_last_alive[self._leaf_fc_address] = 0.0  # Not heard here yet
+
+    def _learn_leaf_fc_address(self, master) -> None:
+        """Note where the LEAF_HEARTBEAT just read came from."""
+        address = getattr(getattr(master, "port", None), "sender", None)
+        old = self._leaf_fc_address
+        if address is None or address == old:
+            return
+        self._leaf_fc_address = address
+        if old and master.clients_last_alive.get(old) == 0.0:
+            master.clients.discard(old)  # Only there because it was restored
+
     def _on_link_message(self, master, msg) -> None:
         """Called by pymavlink for each message, in the thread that reads the link.
 
@@ -1083,13 +1131,15 @@ class MavLinkExternalProxy(ExternalProxy):
         link and whenever PX4 appears. pymavlink itself takes the first
         vehicle-like heartbeat for PX4's.
 
-        Also notes whether the drone is armed: during a download the handlers get
-        no messages. LEAF_HEARTBEAT has a status too, but LeafFC always sends
-        READY_TO_FLY there.
+        Also notes LeafFC's address, and whether the drone is armed: during a
+        download the handlers get no messages. LEAF_HEARTBEAT has a status too,
+        but LeafFC always sends READY_TO_FLY there.
         """
         kind = msg.get_type()
         if kind == "LEAF_STATUS":
             self._leaf_status = (msg.status, time.monotonic())
+        elif kind == "LEAF_HEARTBEAT":
+            self._learn_leaf_fc_address(master)
         if kind != "HEARTBEAT":
             return
         if self._is_px4_heartbeat(msg):
