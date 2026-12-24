@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,6 +20,7 @@ from mavlink_sim import FTP_BURST, FTP_RESET, FTP_TERMINATE, LONG_LOG_ID, mav  #
 from petal_app_manager.proxies.external import (  # noqa: E402
     LongOperationRefusedError,
     MavLinkFTPProxy,
+    _BlockingParser,
 )
 from test_mavlink_link_recovery import Link, make_proxy, wait_until  # noqa: E402
 
@@ -243,3 +245,20 @@ async def test_a_running_one_stops_when_px4_goes_silent(tmp_path):
         with pytest.raises(LongOperationRefusedError, match="PX4 is silent"):
             await asyncio.wait_for(task, 6)
         assert not drone.proxy._download_lock.locked()
+
+
+def test_a_waiting_ftp_operation_does_not_keep_the_link(proxy):
+    """With the locks taken in the other order it did, and a log download and an
+    FTP operation could each wait for the other for ever."""
+    parser = _BlockingParser.__new__(_BlockingParser)
+    parser._log, parser.master, parser.proxy = proxy._log, proxy.master, proxy
+    parser.ftp = SimpleNamespace(cmd_list=lambda _args: SimpleNamespace(return_code=0), list_result=[])
+    with proxy._download_lock:  # as a log download does
+        waiting = threading.Thread(target=parser._ls, args=("log",))
+        waiting.start()
+        time.sleep(0.2)
+        free = proxy._mav_lock.acquire(timeout=0.5)
+        if free:
+            proxy._mav_lock.release()
+    waiting.join(5)
+    assert free, "the FTP operation keeps the link while it waits"

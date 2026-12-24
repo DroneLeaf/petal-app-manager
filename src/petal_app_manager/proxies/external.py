@@ -713,7 +713,9 @@ class MavLinkExternalProxy(ExternalProxy):
         self._reconnect_pending = False
         self._connect_lock = asyncio.Lock()  # Held for the length of a connection attempt
         self._mav_lock = threading.Lock()
-        self._download_lock = threading.Lock()  # Prevent concurrent downloads
+        # Prevents concurrent downloads. Always taken before _mav_lock, so that a
+        # download that waits for its turn does not keep the link.
+        self._download_lock = threading.Lock()
         
         # Rate limiting for logging
         self._last_log_time = {}
@@ -4413,8 +4415,8 @@ class _BlockingParser:
             self._log.info("Downloading %s → %s", remote_path, local_path)
             local_path.parent.mkdir(parents=True, exist_ok=True)
             
-            with self.proxy._mav_lock:
-                with self.proxy._download_lock:
+            with self.proxy._download_lock:
+                with self.proxy._mav_lock:
                     self.proxy._check_long_operation()
 
                     ret = self.ftp.cmd_get(
@@ -4490,8 +4492,8 @@ class _BlockingParser:
         except (OSError, socket.error) as e:
             # Handle connection errors (including "Bad file descriptor")
             self._log.error(f"Download error: {str(e)}")
-            with self.proxy._mav_lock:
-                with self.proxy._download_lock:
+            with self.proxy._download_lock:
+                with self.proxy._mav_lock:
                     self._reset_ftp_state()
 
             # Clean up partial file
@@ -4504,8 +4506,8 @@ class _BlockingParser:
         except RuntimeError as e:
             self._log.error(f"Download error: {str(e)}")
             # Always reset FTP state on error
-            with self.proxy._mav_lock:
-                with self.proxy._download_lock:
+            with self.proxy._download_lock:
+                with self.proxy._mav_lock:
                     self._reset_ftp_state()
 
             # Clean up partial file
@@ -4518,8 +4520,8 @@ class _BlockingParser:
         except Exception as e:
             self._log.error(f"Download error: {str(e)}")
             # Always reset FTP state on error
-            with self.proxy._mav_lock:
-                with self.proxy._download_lock:
+            with self.proxy._download_lock:
+                with self.proxy._mav_lock:
                     self._reset_ftp_state()
 
             # Clean up partial file
@@ -4584,8 +4586,8 @@ class _BlockingParser:
             raise RuntimeError("MAVLink connection not available for delete operation")
 
         # Reset FTP state before starting the delete loop to ensure a clean session
-        with self.proxy._mav_lock:
-            with self.proxy._download_lock:
+        with self.proxy._download_lock:
+            with self.proxy._mav_lock:
                 self._reset_ftp_state()
 
         results: List[Dict[str, Any]] = []
@@ -4722,16 +4724,16 @@ class _BlockingParser:
                             raise OSError("Invalid file descriptor")
                 except (OSError, AttributeError):
                     self._log.warning(f"File descriptor invalid, marking connection as lost (attempt {n}/{retries})")
-                    with self.proxy._mav_lock:
-                        with self.proxy._download_lock:
+                    with self.proxy._download_lock:
+                        with self.proxy._mav_lock:
                             self._reset_ftp_state()
                     if n >= retries:
                         return []
                     time.sleep(delay)
                     continue
                 
-                with self.proxy._mav_lock:
-                    with self.proxy._download_lock:
+                with self.proxy._download_lock:
+                    with self.proxy._mav_lock:
                         # Double-check connection inside the lock
                         if not self.master or not self.proxy.connected:
                             self._log.warning(f"Connection lost during lock acquisition for {path}")
@@ -4818,16 +4820,16 @@ class _BlockingParser:
                             raise OSError("Invalid file descriptor")
                 except (OSError, AttributeError):
                     self._log.warning(f"File descriptor invalid for delete, marking connection as lost (attempt {n}/{retries})")
-                    with self.proxy._mav_lock:
-                        with self.proxy._download_lock:
+                    with self.proxy._download_lock:
+                        with self.proxy._mav_lock:
                             self._reset_ftp_state()
                     if n >= retries:
                         return
                     time.sleep(delay)
                     continue
                 
-                with self.proxy._mav_lock:
-                    with self.proxy._download_lock:
+                with self.proxy._download_lock:
+                    with self.proxy._mav_lock:
                         # Double-check connection inside the lock
                         if not self.master or not self.proxy.connected:
                             self._log.warning(f"Connection lost during lock acquisition for delete {path}")
