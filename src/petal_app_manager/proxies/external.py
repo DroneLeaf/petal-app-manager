@@ -116,11 +116,12 @@ ALLOWED_WHILE_PX4_SILENT: Dict[str, Optional[Tuple[str, frozenset]]] = {
     "LEAF_DO_LAND": None,
     "LEAF_DO_EMERGENCY_ABORT": None,
     "LEAF_MISSION_HEARTBEAT": None,
+    # Not PAUSE (0): the operator gets a clear no, and Land and Abort still work.
     "LEAF_DO_QGC_MISSION_CONTROL_CMD": ("cmd", frozenset({
-        0,  # PAUSE
         2,  # ABORT
         3,  # LAND_IN_PLACE
     })),
+    # The paused states correct the status of a mission that was paused before.
     # Not SCHEDULED_PAUSE (3): LeafFC starts the mission on it, as on RUNNING,
     # unless the mission is running already.
     "LEAF_SET_MISSION_STATE": ("state", frozenset({

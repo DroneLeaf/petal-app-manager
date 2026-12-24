@@ -53,7 +53,6 @@ ALLOWED = {
     "emergency abort": mav.MAVLink_leaf_do_emergency_abort_message(1),
     "heartbeat, running": mission_heartbeat(mav.LEAF_MISSION_STATE_RUNNING),
     "heartbeat, idle": mission_heartbeat(mav.LEAF_MISSION_STATE_IDLE),
-    "command pause": command(mav.LEAF_MISSION_CONTROL_PAUSE),
     "command abort": command(mav.LEAF_MISSION_CONTROL_ABORT),
     "command land in place": command(mav.LEAF_MISSION_CONTROL_LAND_IN_PLACE),
     "state paused mid step": state(mav.LEAF_MISSION_STATE_PAUSED_MID_STEP),
@@ -71,6 +70,7 @@ REFUSED = {
     "state scheduled pause": state(mav.LEAF_MISSION_STATE_SCHEDULED_PAUSE),
     "state safety": state(mav.LEAF_MISSION_STATE_SAFETY),
     "state unknown": state(77),
+    "command pause": command(mav.LEAF_MISSION_CONTROL_PAUSE),
     "command resume": command(mav.LEAF_MISSION_CONTROL_RESUME),
     "command return": command(mav.LEAF_MISSION_CONTROL_RETURN_TO_LAUNCH),
     "command ready": command(mav.LEAF_MISSION_CONTROL_READY),
@@ -316,7 +316,7 @@ def test_repeated_refusals_do_not_flood_the_log(proxy, caplog):
 # --------------------------------------------------------------- end to end
 
 @pytest.mark.asyncio
-async def test_pause_and_land_reach_leaf_fc_and_a_start_does_not():
+async def test_a_paused_state_and_land_reach_leaf_fc_and_a_start_does_not():
     async with Link() as link:
         await link.lose_px4()
         proxy = link.proxy

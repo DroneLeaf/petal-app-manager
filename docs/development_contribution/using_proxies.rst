@@ -385,7 +385,7 @@ While ``connected`` is ``False``, ``send()`` passes only messages that stop, hol
 land or correct a status, and text for the operator:
 
 - ``LEAF_DO_LAND``, ``LEAF_DO_EMERGENCY_ABORT``, ``LEAF_MISSION_HEARTBEAT``
-- ``LEAF_DO_QGC_MISSION_CONTROL_CMD`` with ``PAUSE``, ``ABORT`` or ``LAND_IN_PLACE``
+- ``LEAF_DO_QGC_MISSION_CONTROL_CMD`` with ``ABORT`` or ``LAND_IN_PLACE``, not with ``PAUSE``
 - ``LEAF_SET_MISSION_STATE`` with ``IDLE``, ``READY``, ``PAUSED_MID_STEP``,
   ``PAUSED_BETWEEN_STEPS``, ``COMPLETED``, ``FAILED`` or ``CANCELLED``
 - ``LEAF_SAY_TO_QGC``, text for the operator: at most 2 per second, more are dropped
@@ -416,7 +416,7 @@ again.
    - Only this Petal App Manager is new: petal-leafsdk does not ask ``px4_alive``. It
      can start a mission while PX4 is silent, and takes a refused message for sent.
      Trajectories go to LeafFC through Redis, so they are not refused here.
-   - Only petal-leafsdk is new: there is no ``px4_alive`` to ask, and a pause or a
+   - Only petal-leafsdk is new: there is no ``px4_alive`` to ask, and a
      landing does not reach LeafFC while PX4 is silent.
 
 **Log downloads and file operations:**
