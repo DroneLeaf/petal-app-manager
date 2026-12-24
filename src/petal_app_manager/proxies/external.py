@@ -628,6 +628,7 @@ class MavLinkExternalProxy(ExternalProxy):
         self._heartbeat_task = None
         self._connection_monitor_task = None
         self._reconnect_pending = False
+        self._connect_lock = asyncio.Lock()  # Held for the length of a connection attempt
         self._mav_lock = threading.Lock()
         self._download_lock = threading.Lock()  # Prevent concurrent downloads
         
@@ -835,7 +836,20 @@ class MavLinkExternalProxy(ExternalProxy):
             self._log.warning(f"Initial MAVLink connection attempt failed: {e} - will retry in background")
 
     async def _establish_connection(self):
-        """Establish MAVLink connection and wait for heartbeat."""
+        """Establish MAVLink connection and wait for heartbeat.
+
+        If an attempt is already running, wait for it instead of starting
+        another: a second UDP socket on the port takes all traffic away from
+        the first, which then waits for a heartbeat that cannot arrive.
+        """
+        if self._connect_lock.locked():
+            async with self._connect_lock:
+                return
+        async with self._connect_lock:
+            await self._run_connection_attempt()
+
+    async def _run_connection_attempt(self):
+        """One connection attempt. Call it through _establish_connection()."""
         try:
             if self.master:
                 # Check if any FTP operations are in progress before closing connection
@@ -1101,23 +1115,33 @@ class MavLinkExternalProxy(ExternalProxy):
 
     # ------------------- I/O primitives --------------------- #
     def _io_read_once(self, timeout: float = 0.0) -> List[Tuple[str, Any]]:
-        if not self.master or not self.connected:
+        if not self.master or self._connect_lock.locked():
+            # Nothing to read, or a connection attempt is reading the link.
+            time.sleep(timeout)
             return []
 
-        out: List[Tuple[str, Any]] = []
+        # While disconnected, listen for heartbeats only: the first one brings
+        # the link back. Do not block then, because connection attempts are put
+        # off for as long as they see _mav_lock held.
+        connected = self.connected
+
+        # One message per call: collecting until the link goes quiet never ends
+        # on a busy link, and nothing (heartbeats included) is handled meanwhile.
         try:
-            while True:
-                with self._mav_lock:
-                    msg = self.master.recv_match(blocking=True, timeout=timeout)
-                    if msg is None:
-                        break
-            
-                msg_type = msg.get_type()
-                msg_id = msg.get_msgId()
-                
-                out.append(("mav", msg))
-                out.append((str(msg_id), msg))
-                out.append((msg_type, msg))
+            with self._mav_lock:
+                msg = self.master.recv_match(blocking=connected, timeout=timeout)
+            if msg is None:
+                if not connected:
+                    time.sleep(timeout)
+                return []
+            if not connected and msg.get_type() != "HEARTBEAT":
+                return []
+
+            return [
+                ("mav", msg),
+                (str(msg.get_msgId()), msg),
+                (msg.get_type(), msg),
+            ]
 
         except (OSError, socket.error) as e:
             # Handle connection errors gracefully
@@ -1132,7 +1156,7 @@ class MavLinkExternalProxy(ExternalProxy):
             # Don't mark as disconnected here, let the heartbeat monitor handle it
             time.sleep(timeout)
         
-        return out
+        return []
 
     def _io_write_once(self, batches):
         """Send queued MAVLink messages."""
