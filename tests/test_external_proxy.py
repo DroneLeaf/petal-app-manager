@@ -91,7 +91,8 @@ class MockExternalProxy(MavLinkExternalProxy):
         super().__init__(endpoint="udp:dummy:14550", baud=57600, maxlen=maxlen, source_system_id=1, source_component_id=1)
         self.sent_messages = defaultdict(list)
         self.received_messages = []
-        self.master = None  # Override to avoid MAVLink connection
+        self.master = Mock()  # Override to avoid MAVLink connection
+        self.connected = True  # send() refuses messages while PX4 is silent
         # Initialize _recv for message buffering (needed for duplicate filtering test)
         from collections import deque
         self._recv: Dict[str, Deque[Any]] = {}
@@ -113,7 +114,7 @@ class MockExternalProxy(MavLinkExternalProxy):
     def _io_write_once(self, batches):
         # Store sent messages for verification
         for key, msgs in batches.items():
-            self.sent_messages[key].extend(msgs)
+            self.sent_messages[key].extend(msg for msg, *_ in msgs)
     
     def simulate_receive(self, key: str, msg: str):
         """Simulate receiving a message."""
@@ -471,7 +472,7 @@ async def test_burst_interval_real_world_scenario():
     def timed_io_write_once(batches):
         timestamp = time.time()
         for key, msgs in batches.items():
-            for msg in msgs:
+            for msg, *_ in msgs:
                 sent_messages_with_time.append((timestamp, key, msg))
         return original_io_write_once(batches)
     
