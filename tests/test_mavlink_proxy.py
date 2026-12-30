@@ -79,6 +79,8 @@ class MockMavlink:
             if self._px4_time_msg is not None:
                 return self._px4_time_msg
             return None
+        if blocking and timeout:
+            time.sleep(timeout)  # as the real one: without it the reader thread spins
         return None
     
     def close(self):
@@ -252,6 +254,31 @@ def _patch_pymavlink(px4_time_msg=None):
     return p_pkg, p_mod1, p_mod2, p_mod3
 
 
+@pytest.fixture(autouse=True)
+def stop_leftover_threads(monkeypatch):
+    """End the I/O threads of every proxy that a test started and did not stop.
+
+    Left running, they take the processor from the tests that come after.
+    """
+    started = []
+    start = MavLinkExternalProxy.start
+
+    async def remember(self):
+        started.append(self)
+        await start(self)
+
+    monkeypatch.setattr(MavLinkExternalProxy, "start", remember)
+    yield
+    for proxy in started:
+        threads = proxy._io_thread_send, proxy._io_thread_recv
+        proxy._send_running.clear()
+        proxy._recv_running.clear()
+        for thread in threads:
+            if thread:
+                thread.join(timeout=5)
+                assert not thread.is_alive(), "an I/O thread did not end"
+
+
 async def build_proxy(px4_time_msg=None) -> MavLinkExternalProxy:
     p_pkg, p_mod1, p_mod2, p_mod3 = _patch_pymavlink(px4_time_msg)
     with p_pkg, p_mod1, p_mod2, p_mod3:
@@ -293,6 +320,7 @@ async def build_ftp_proxy(px4_time_msg=None) -> MavLinkFTPProxy:
             proxy.connected = True
             # Also set the master to the mock
             proxy.master = MockMavlink(log_entry=True, px4_time_msg=px4_time_msg)
+            proxy._last_px4_heartbeat = float("inf")  # PX4 stays there, disarmed
             
         # Even if connected, the parser might still be None due to timing issues
         # with the async _schedule_reconnect() task, so ensure it's initialized
